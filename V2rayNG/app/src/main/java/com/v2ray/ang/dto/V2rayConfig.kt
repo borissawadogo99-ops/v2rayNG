@@ -176,7 +176,8 @@ data class V2rayConfig(
                 var headers: Map<String, String>? = null,
                 val maxEarlyData: Int? = null,
                 val useBrowserForwarding: Boolean? = null,
-                val acceptProxyProtocol: Boolean? = null
+                val acceptProxyProtocol: Boolean? = null,
+                var heartbeatPeriod: Int? = null
             )
 
             data class HttpupgradeSettingsBean(
@@ -200,6 +201,7 @@ data class V2rayConfig(
             data class SockoptBean(
                 var TcpNoDelay: Boolean? = null,
                 var tcpKeepAliveIdle: Int? = null,
+                var tcpKeepAliveInterval: Int? = null,
                 var tcpFastOpen: Boolean? = null,
                 var tproxy: String? = null,
                 var mark: Int? = null,

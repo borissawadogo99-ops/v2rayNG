@@ -558,7 +558,12 @@ object CoreOutboundBuilder {
                 wssetting.host = host.orEmpty()
                 sni = host
                 wssetting.path = path ?: "/"
+                wssetting.heartbeatPeriod = 10
                 streamSettings.wsSettings = wssetting
+                val so = streamSettings.sockopt
+                    ?: OutboundBean.StreamSettingsBean.SockoptBean().also { streamSettings.sockopt = it }
+                so.tcpKeepAliveIdle = 15
+                so.tcpKeepAliveInterval = 15
             }
 
             NetworkType.HTTP_UPGRADE.type -> {

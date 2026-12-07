@@ -94,6 +94,8 @@ object NotificationManager {
         mBuilder = NotificationCompat.Builder(service, channelId)
             .setSmallIcon(R.drawable.ic_stat_name)
             .setContentTitle(currentConfig?.remarks ?: service.getString(R.string.app_name))
+            .setContentText("( que pour la qualité 💥🔥 )")
+            .setLargeIcon(android.graphics.BitmapFactory.decodeResource(service.resources, R.drawable.sbs_logo))
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setOngoing(true)
             .setShowWhen(false)
@@ -186,8 +188,13 @@ object NotificationManager {
             } else {
                 mBuilder?.setSmallIcon(R.drawable.ic_stat_direct)
             }
-            mBuilder?.setStyle(NotificationCompat.BigTextStyle().bigText(contentText))
-            mBuilder?.setContentText(contentText)
+            val boom = "( que pour la qualité 💥🔥 )"
+            mBuilder?.setStyle(
+                NotificationCompat.BigTextStyle().bigText(
+                    if (contentText.isNullOrBlank()) boom else boom + "\n" + contentText
+                )
+            )
+            mBuilder?.setContentText(boom)
             getNotificationManager()?.notify(NOTIFICATION_ID, mBuilder?.build())
         }
     }

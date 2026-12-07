@@ -61,6 +61,7 @@ import com.v2ray.ang.ui.mobile.compose.ThemeManager
 import com.v2ray.ang.ui.mobile.main.MainAction
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -226,6 +227,7 @@ fun SbsHome(
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
     val scheme = MaterialTheme.colorScheme
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var upRate by remember { mutableLongStateOf(0L) }
@@ -237,6 +239,7 @@ fun SbsHome(
     var usageWeek by remember { mutableLongStateOf(usageDays(7)) }
     var usageMonthTotal by remember { mutableLongStateOf(usageMonth()) }
     var latency by remember { mutableLongStateOf(-2L) }
+    var showMenu by remember { mutableStateOf(false) }
     val paletteIndex by ThemeManager.sbsPalette.collectAsState()
     val profile = remember(selectedGuid) { selectedGuid?.let { MmkvManager.decodeServerConfig(it) } }
 
@@ -289,6 +292,24 @@ fun SbsHome(
     val sessionStart = SbsSession.startMs
     val duration = if (isRunning && sessionStart > 0L) now - sessionStart else 0L
 
+    if (showMenu) {
+        AlertDialog(
+            onDismissRequest = { showMenu = false },
+            title = { Text("Paramètres") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    BigButton("A · Importer / Coller", Modifier.fillMaxWidth()) { showMenu = false; onImport() }
+                    BigButton("B · Mes comptes", Modifier.fillMaxWidth()) { showMenu = false; onAccounts() }
+                    OutlinedButton(onClick = { showMenu = false; onSettings() }, modifier = Modifier.fillMaxWidth()) {
+                        Text("Réglages de l'application")
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = { TextButton(onClick = { showMenu = false }) { Text("Fermer") } }
+        )
+    }
+
     Column(
         modifier = modifier
             .fillMaxWidth()
@@ -301,7 +322,7 @@ fun SbsHome(
                 "⚙ Paramètres",
                 color = scheme.onSurfaceVariant,
                 fontSize = 13.sp,
-                modifier = Modifier.clip(RoundedCornerShape(10.dp)).clickable(onClick = onSettings).padding(8.dp)
+                modifier = Modifier.clip(RoundedCornerShape(10.dp)).clickable { showMenu = true }.padding(8.dp)
             )
         }
 
@@ -313,7 +334,16 @@ fun SbsHome(
                     .clip(CircleShape)
                     .background(Brush.radialGradient(listOf(accent, accent.copy(alpha = 0.7f))))
                     .border(4.dp, Color.White.copy(alpha = 0.85f), CircleShape)
-                    .clickable(onClick = onToggle),
+                    .clickable {
+                        if (isRunning) onToggle()
+                        else scope.launch {
+                            val h = profile?.server
+                            val pt = profile?.serverPort?.toIntOrNull()
+                            val ok = h.isNullOrBlank() || pt == null || tcpLatency(h, pt) >= 0L || tcpLatency(h, pt) >= 0L
+                            if (ok) onToggle()
+                            else android.widget.Toast.makeText(context, "Serveur injoignable : connexion annulée", android.widget.Toast.LENGTH_LONG).show()
+                        }
+                    },
                 contentAlignment = Alignment.Center
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -344,18 +374,20 @@ fun SbsHome(
             if (isRunning) "Connected" else "Disconnected",
             color = accent, fontSize = 24.sp, fontWeight = FontWeight.ExtraBold, textAlign = TextAlign.Center
         )
+        if (isRunning) {
+            Spacer(Modifier.height(6.dp))
+            Text(
+                "( que pour la qualité 💥🔥 )",
+                color = accent, fontSize = 28.sp, lineHeight = 34.sp,
+                fontWeight = FontWeight.ExtraBold, textAlign = TextAlign.Center
+            )
+        }
         Spacer(Modifier.height(10.dp))
 
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Stat("⏱ Chrono", formatDuration(duration), if (isRunning) "en ligne" else "—", Modifier.weight(1f))
             Stat("↑ Envoyé", formatBytes(sentTotal), formatRate(upRate), Modifier.weight(1f))
             Stat("↓ Reçu", formatBytes(recvTotal), formatRate(downRate), Modifier.weight(1f))
-        }
-
-        Spacer(Modifier.height(10.dp))
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            BigButton("A · Importer / Coller", Modifier.weight(1f), onImport)
-            BigButton("B · Mes comptes", Modifier.weight(1f), onAccounts)
         }
 
         Spacer(Modifier.height(10.dp))
