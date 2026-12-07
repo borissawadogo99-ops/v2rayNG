@@ -1,6 +1,10 @@
 package com.v2ray.ang.ui.mobile.main.component
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.Text
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.calculateEndPadding
@@ -60,6 +64,10 @@ fun MainScreen(
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     var showSearch by rememberSaveable { mutableStateOf(false) }
+    var showAccounts by rememberSaveable { mutableStateOf(false) }
+    var showSbsImport by remember { mutableStateOf(false) }
+    var showSbsExpiry by remember { mutableStateOf(false) }
+    BackHandler(enabled = showAccounts) { showAccounts = false }
     val searchQuery = uiState.searchQuery
     var showDelAllConfirm by remember { mutableStateOf(false) }
     var showDelDuplicateConfirm by remember { mutableStateOf(false) }
@@ -136,6 +144,9 @@ fun MainScreen(
         QRCodeDialog(bitmap = shareQRCodeBitmap, onDismiss = { onAction(MainAction.DismissQRCodeDialog) })
     }
 
+    if (showSbsImport) SbsImportDialog(onAction = onAction, onDismiss = { showSbsImport = false })
+    if (showSbsExpiry) SbsExpiryDialog(guid = selectedGuid, onDismiss = { showSbsExpiry = false })
+
     ModalNavigationDrawer(
         drawerState = drawerState,
         drawerContent = {
@@ -185,7 +196,21 @@ fun MainScreen(
             val bottomBarHeight = with(LocalDensity.current) { bottomBarHeightPx.toDp() }
 
             Box(Modifier.fillMaxSize()) {
-            if (groups.isNotEmpty()) {
+            if (!showAccounts) {
+                SbsHome(
+                    isRunning = isRunning,
+                    selectedGuid = selectedGuid,
+                    onToggle = { onAction(MainAction.ToggleService) },
+                    onImport = { showSbsImport = true },
+                    onAccounts = { showAccounts = true },
+                    onExpiry = { showSbsExpiry = true },
+                    onSettings = { onNavigate(MainDestination.Settings) },
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding)
+                )
+            }
+            if (showAccounts && groups.isNotEmpty()) {
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
@@ -196,6 +221,9 @@ fun MainScreen(
                             end = innerPadding.calculateEndPadding(layoutDirection)
                         )
                 ) {
+                    Row {
+                        TextButton(onClick = { showAccounts = false }) { Text("← Accueil") }
+                    }
                     if (groups.size > 1) {
                         GroupTabBar(
                             groups = groups,
@@ -247,7 +275,7 @@ fun MainScreen(
                     }
                 }
             }
-                MainBottomBar(
+                if (showAccounts) MainBottomBar(
                     displayText = displayText,
                     isRunning = isRunning,
                     isDarkTheme = isDarkTheme,

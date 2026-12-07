@@ -5,6 +5,7 @@ import android.os.Build
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.dynamicDarkColorScheme
@@ -112,7 +113,45 @@ val colorFabInactiveDark = Color(0xFF646464) // Dark Gray
 val dividerColorLight = Color(0xFFE0E0E0) // Light Gray
 val dividerColorDark = Color(0xFF424242) // Dark Gray
 
+class SbsPalette(
+    val name: String,
+    val preview: Color,
+    val primary: Color?,
+    val container: Color?,
+    val tertiary: Color?,
+    val secondary: Color?,
+)
+
+val SbsPalettes = listOf(
+    SbsPalette("Défaut", Color(0xFFC0C0C0), null, null, null, null),
+    SbsPalette("Bleu", Color(0xFF1EA7FF), Color(0xFF1EA7FF), Color(0xFF0B1A33), Color(0xFF2BD9A0), Color(0xFFFFC93C)),
+    SbsPalette("Vert", Color(0xFF1B8A3E), Color(0xFF1B8A3E), Color(0xFF10301B), Color(0xFF3DDC6E), Color(0xFFD4AF37)),
+    SbsPalette("Violet", Color(0xFF8B5CF6), Color(0xFF8B5CF6), Color(0xFF241A45), Color(0xFFC084FC), Color(0xFFFFC93C)),
+    SbsPalette("Orange", Color(0xFFF97910), Color(0xFFF97910), Color(0xFF3A2008), Color(0xFFFFB366), Color(0xFF2BD9A0)),
+)
+
+fun ColorScheme.withSbsPalette(index: Int): ColorScheme {
+    val p = SbsPalettes.getOrNull(index) ?: return this
+    if (p.primary == null) return this
+    return copy(
+        primary = p.primary,
+        primaryContainer = p.container ?: primaryContainer,
+        tertiary = p.tertiary ?: tertiary,
+        secondary = p.secondary ?: secondary,
+        surfaceTint = p.primary,
+        inversePrimary = p.primary,
+    )
+}
+
 object ThemeManager {
+    private val _sbsPalette = MutableStateFlow(MmkvManager.decodeSettingsInt("sbs_palette", 0))
+    val sbsPalette: StateFlow<Int> = _sbsPalette.asStateFlow()
+
+    fun setSbsPalette(index: Int) {
+        MmkvManager.encodeSettings("sbs_palette", index)
+        _sbsPalette.value = index
+    }
+
     private val _themeMode = MutableStateFlow(
         MmkvManager.decodeSettingsString(AppConfig.PREF_UI_MODE_NIGHT, "0") ?: "0"
     )
@@ -160,7 +199,8 @@ fun AppTheme(
 ) {
     val dynamicColor by ThemeManager.dynamicColorEnabled.collectAsState()
     val context = LocalContext.current
-    val colorScheme = when {
+    val sbsPaletteIndex by ThemeManager.sbsPalette.collectAsState()
+    val baseScheme = when {
         dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
             if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
         }
@@ -168,6 +208,7 @@ fun AppTheme(
         darkTheme -> DarkColor
         else -> LightColor
     }
+    val colorScheme = baseScheme.withSbsPalette(sbsPaletteIndex)
     val view = LocalView.current
     if (!view.isInEditMode) {
         SideEffect {
