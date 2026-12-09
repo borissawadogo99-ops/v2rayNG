@@ -211,9 +211,126 @@ private fun BigButton(label: String, modifier: Modifier, onClick: () -> Unit) {
     ) { Text(label, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp) }
 }
 
+
+private fun localIp(running: Boolean): String {
+  return try {
+    var best = ""
+    val ifs = java.net.NetworkInterface.getNetworkInterfaces()
+    while (ifs != null && ifs.hasMoreElements()) {
+        val ni = ifs.nextElement()
+        if (!ni.isUp || ni.isLoopback) continue
+        val isTun = ni.name.startsWith("tun")
+        if (running != isTun && running) continue
+        val addrs = ni.inetAddresses
+        while (addrs.hasMoreElements()) {
+            val a = addrs.nextElement()
+            if (a is java.net.Inet4Address && !a.isLoopbackAddress) {
+                if (isTun == running) return a.hostAddress ?: ""
+                if (best.isEmpty()) best = a.hostAddress ?: ""
+            }
+        }
+    }
+    best
+  } catch (e: Exception) { "" }
+}
+
+private suspend fun publicIp(): String = withContext(Dispatchers.IO) {
+    try {
+        val c = java.net.URL("https://api.ipify.org").openConnection() as java.net.HttpURLConnection
+        c.connectTimeout = 5000; c.readTimeout = 5000
+        val r = c.inputStream.bufferedReader().readText().trim()
+        c.disconnect()
+        if (r.length in 7..45) r else ""
+    } catch (e: Exception) { "" }
+}
+
+private fun formatRemaining(ms: Long): String {
+    val total = (ms / 1000).coerceAtLeast(0)
+    val d = total / 86400
+    val h = (total % 86400) / 3600
+    val m = (total % 3600) / 60
+    val s = total % 60
+    val hms = String.format(Locale.US, "%02d:%02d:%02d", h, m, s)
+    return if (d > 0) "${d}j $hms" else hms
+}
+
+@Composable
+private fun Section(title: String, content: @Composable () -> Unit) {
+    val scheme = MaterialTheme.colorScheme
+    Row(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(scheme.surfaceContainer)
+            .padding(end = 14.dp)
+    ) {
+        Box(Modifier.width(5.dp).height(76.dp).background(scheme.primary))
+        Column(Modifier.padding(start = 12.dp, top = 10.dp, bottom = 10.dp).weight(1f)) {
+            Text(title, color = scheme.primary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+            content()
+        }
+    }
+}
+
+@Composable
+private fun SbsSubscriptionDialog(
+    name: String, expMs: Long, tick: Long, usageMonthBytes: Long,
+    onAddTime: () -> Unit, onDismiss: () -> Unit
+) {
+    val rem = if (expMs > 0L) expMs + 86400000L - tick else 0L
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Abonnement") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                InfoRow("Compte", name)
+                InfoRow("Expire le", if (expMs > 0L) fmtDate(expMs) else "non définie")
+                InfoRow("Temps restant", if (expMs <= 0L) "—" else if (rem <= 0L) "expiré" else formatRemaining(rem))
+                InfoRow("Consommé ce mois", formatBytes(usageMonthBytes))
+            }
+        },
+        confirmButton = { Button(onClick = onAddTime) { Text("Ajouter du temps") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Fermer") } }
+    )
+}
+
+@Composable
+private fun SbsResellerDialog(accountName: String, onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    var wa by remember { mutableStateOf(MmkvManager.decodeSettingsString("sbs_reseller_wa", "") ?: "") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Espace revendeur") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Numéro WhatsApp de ton revendeur (avec l'indicatif, ex. 22670000000) :", fontSize = 13.sp)
+                OutlinedTextField(
+                    value = wa, onValueChange = { wa = it.filter { c -> c.isDigit() } },
+                    modifier = Modifier.fillMaxWidth(), singleLine = true,
+                    placeholder = { Text("22670000000") }
+                )
+                Text("Le message de renouvellement contient le nom de ton compte.", fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        },
+        confirmButton = {
+            Button(onClick = {
+                MmkvManager.encodeSettings("sbs_reseller_wa", wa)
+                if (wa.length >= 8) {
+                    try {
+                        val msg = "Bonjour, je veux renouveler mon compte SBS TUNNEL : $accountName"
+                        val uri = android.net.Uri.parse("https://wa.me/$wa?text=" + android.net.Uri.encode(msg))
+                        context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, uri)
+                            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
+                    } catch (e: Exception) { }
+                }
+                onDismiss()
+            }) { Text("Écrire au revendeur") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Fermer") } }
+    )
+}
+
 /**
- * SBS TUNEL home: gear, round connect button (green / red), chrono, sent / received,
- * A = import, B = accounts, network card, server + latency, expiry, usage, theme.
+ * SBS TUNEL home (cards layout): header, IP card, network card, round connect button,
+ * status + speed + totals, remaining time card, usage, theme.
  */
 @Composable
 fun SbsHome(
@@ -230,6 +347,7 @@ fun SbsHome(
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     val scheme = MaterialTheme.colorScheme
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    var tick by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var upRate by remember { mutableLongStateOf(0L) }
     var downRate by remember { mutableLongStateOf(0L) }
     var sentTotal by remember { mutableLongStateOf(0L) }
@@ -240,11 +358,34 @@ fun SbsHome(
     var usageMonthTotal by remember { mutableLongStateOf(usageMonth()) }
     var latency by remember { mutableLongStateOf(-2L) }
     var showMenu by remember { mutableStateOf(false) }
+    var showSub by remember { mutableStateOf(false) }
+    var showReseller by remember { mutableStateOf(false) }
+    var ipLocal by remember { mutableStateOf("") }
+    var ipVpn by remember { mutableStateOf("") }
     val paletteIndex by ThemeManager.sbsPalette.collectAsState()
     val profile = remember(selectedGuid) { selectedGuid?.let { MmkvManager.decodeServerConfig(it) } }
 
+    LaunchedEffect(Unit) {
+        while (true) { delay(1000); tick = System.currentTimeMillis() }
+    }
+
     LaunchedEffect(isRunning) {
         netType = networkType(context)
+        ipLocal = localIp(isRunning)
+        ipVpn = ""
+        if (isRunning) {
+            delay(2500)
+            ipLocal = localIp(true)
+            var tries = 0
+            while (ipVpn.isEmpty() && tries < 4) {
+                ipVpn = publicIp()
+                tries++
+                if (ipVpn.isEmpty()) delay(2500)
+            }
+        }
+    }
+
+    LaunchedEffect(isRunning) {
         if (!isRunning) {
             delay(2500)
             SbsSession.startMs = 0L
@@ -291,15 +432,24 @@ fun SbsHome(
     val accent = if (isRunning) SbsGreen else SbsRed
     val sessionStart = SbsSession.startMs
     val duration = if (isRunning && sessionStart > 0L) now - sessionStart else 0L
+    val accountName = profile?.remarks?.ifBlank { "(sans nom)" } ?: "Aucun compte"
+    val expMs = MmkvManager.decodeSettingsLong(expKey(selectedGuid), 0L)
+    val remaining = if (expMs > 0L) expMs + 86400000L - tick else 0L
 
     if (showMenu) {
         AlertDialog(
             onDismissRequest = { showMenu = false },
-            title = { Text("Paramètres") },
+            title = { Text("Menu") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     BigButton("A · Importer / Coller", Modifier.fillMaxWidth()) { showMenu = false; onImport() }
                     BigButton("B · Mes comptes", Modifier.fillMaxWidth()) { showMenu = false; onAccounts() }
+                    OutlinedButton(onClick = { showMenu = false; showSub = true }, modifier = Modifier.fillMaxWidth()) {
+                        Text("Abonnement")
+                    }
+                    OutlinedButton(onClick = { showMenu = false; showReseller = true }, modifier = Modifier.fillMaxWidth()) {
+                        Text("Espace revendeur")
+                    }
                     OutlinedButton(onClick = { showMenu = false; onSettings() }, modifier = Modifier.fillMaxWidth()) {
                         Text("Réglages de l'application")
                     }
@@ -309,6 +459,11 @@ fun SbsHome(
             dismissButton = { TextButton(onClick = { showMenu = false }) { Text("Fermer") } }
         )
     }
+    if (showSub) {
+        SbsSubscriptionDialog(accountName, expMs, tick, usageMonthTotal,
+            onAddTime = { showSub = false; onExpiry() }, onDismiss = { showSub = false })
+    }
+    if (showReseller) SbsResellerDialog(accountName) { showReseller = false }
 
     Column(
         modifier = modifier
@@ -317,15 +472,56 @@ fun SbsHome(
             .padding(horizontal = 16.dp, vertical = 8.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            androidx.compose.foundation.Image(
+                painter = androidx.compose.ui.res.painterResource(com.v2ray.ang.R.drawable.sbs_logo),
+                contentDescription = null,
+                modifier = Modifier.size(52.dp).clip(RoundedCornerShape(14.dp))
+            )
+            Column(Modifier.padding(start = 10.dp).weight(1f)) {
+                Text("SBS TUNNEL", color = scheme.onSurface, fontSize = 22.sp, fontWeight = FontWeight.ExtraBold)
+                Text("Rapide · Fiable · Sécurisé", color = scheme.secondary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+            }
+            Box(
+                Modifier.size(44.dp).clip(CircleShape).background(scheme.primary).clickable { showMenu = true },
+                contentAlignment = Alignment.Center
+            ) { Text("☰", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold) }
+        }
+
+        Spacer(Modifier.height(12.dp))
+        Section("IP LOCALE") {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    ipLocal.ifBlank { "—" }, color = if (isRunning) SbsGreen else scheme.onSurface,
+                    fontSize = 26.sp, fontWeight = FontWeight.ExtraBold, modifier = Modifier.weight(1f)
+                )
+                Text(if (isRunning) "🛡" else "⚠", fontSize = 22.sp)
+            }
             Text(
-                "⚙ Paramètres",
-                color = scheme.onSurfaceVariant,
-                fontSize = 13.sp,
-                modifier = Modifier.clip(RoundedCornerShape(10.dp)).clickable { showMenu = true }.padding(8.dp)
+                "IP du VPN : " + (if (!isRunning) "—" else ipVpn.ifBlank { "recherche…" }),
+                color = scheme.onSurfaceVariant, fontSize = 12.sp
             )
         }
 
+        Spacer(Modifier.height(10.dp))
+        Section("RÉSEAU") {
+            Text(operatorName(context), color = scheme.onSurface, fontSize = 20.sp, fontWeight = FontWeight.ExtraBold)
+            Text(
+                "$netType · ${countryCode(context)} · " + (profile?.configType?.name ?: "—"),
+                color = scheme.onSurfaceVariant, fontSize = 12.sp
+            )
+            if (profile != null) {
+                val latencyText = when {
+                    latency >= 0 -> "$latency ms"
+                    latency == -1L -> "injoignable"
+                    else -> "—"
+                }
+                Text("Serveur : $accountName · $latencyText",
+                    color = if (latency >= 0) SbsGreen else SbsRed, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            }
+        }
+
+        Spacer(Modifier.height(16.dp))
         Box(Modifier.size(176.dp), contentAlignment = Alignment.Center) {
             Box(Modifier.size(176.dp).border(3.dp, accent.copy(alpha = 0.55f), CircleShape))
             Box(
@@ -346,109 +542,76 @@ fun SbsHome(
                     },
                 contentAlignment = Alignment.Center
             ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Canvas(Modifier.size(46.dp)) {
-                        val s = size.minDimension
-                        val stroke = s * 0.11f
-                        drawArc(
-                            color = Color.White, startAngle = -55f, sweepAngle = 290f, useCenter = false,
-                            topLeft = Offset(stroke / 2, stroke / 2), size = Size(s - stroke, s - stroke),
-                            style = Stroke(width = stroke, cap = StrokeCap.Round)
-                        )
-                        drawLine(
-                            color = Color.White, start = Offset(s / 2, stroke / 2), end = Offset(s / 2, s * 0.45f),
-                            strokeWidth = stroke, cap = StrokeCap.Round
-                        )
-                    }
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        if (isRunning) "DÉCONNECTER" else "CONNECTER",
-                        color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold
+                Canvas(Modifier.size(56.dp)) {
+                    val s = size.minDimension
+                    val stroke = s * 0.11f
+                    drawArc(
+                        color = Color.White, startAngle = -55f, sweepAngle = 290f, useCenter = false,
+                        topLeft = Offset(stroke / 2, stroke / 2), size = Size(s - stroke, s - stroke),
+                        style = Stroke(width = stroke, cap = StrokeCap.Round)
+                    )
+                    drawLine(
+                        color = Color.White, start = Offset(s / 2, stroke / 2), end = Offset(s / 2, s * 0.45f),
+                        strokeWidth = stroke, cap = StrokeCap.Round
                     )
                 }
             }
         }
 
-        Spacer(Modifier.height(10.dp))
-        Text(
-            if (isRunning) "Connected" else "Disconnected",
-            color = accent, fontSize = 24.sp, fontWeight = FontWeight.ExtraBold, textAlign = TextAlign.Center
-        )
+        Spacer(Modifier.height(12.dp))
+        Column(
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(scheme.surfaceContainer).padding(12.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text(if (isRunning) "CONNECTÉ" else "DÉCONNECTÉ", color = accent, fontSize = 22.sp, fontWeight = FontWeight.ExtraBold)
+            Text("Temps de connexion : " + formatDuration(duration), color = scheme.onSurfaceVariant, fontSize = 13.sp)
+        }
         if (isRunning) {
-            Spacer(Modifier.height(6.dp))
+            Spacer(Modifier.height(8.dp))
             Text(
                 "( que pour la qualité 💥🔥 )",
                 color = accent, fontSize = 28.sp, lineHeight = 34.sp,
                 fontWeight = FontWeight.ExtraBold, textAlign = TextAlign.Center
             )
         }
-        Spacer(Modifier.height(10.dp))
-
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Stat("⏱ Chrono", formatDuration(duration), if (isRunning) "en ligne" else "—", Modifier.weight(1f))
-            Stat("↑ Envoyé", formatBytes(sentTotal), formatRate(upRate), Modifier.weight(1f))
-            Stat("↓ Reçu", formatBytes(recvTotal), formatRate(downRate), Modifier.weight(1f))
-        }
-
-        Spacer(Modifier.height(10.dp))
-        Card {
-            Text("Informations réseau", color = scheme.secondary, fontWeight = FontWeight.Bold, fontSize = 13.sp)
-            Spacer(Modifier.height(4.dp))
-            InfoRow("Réseau", operatorName(context))
-            InfoRow("Type", netType)
-            InfoRow("Pays", countryCode(context))
-        }
-
         Spacer(Modifier.height(8.dp))
-        Card {
-            Text("SERVEUR ACTIF", color = scheme.onSurfaceVariant, fontSize = 11.sp)
-            Text(
-                profile?.remarks?.ifBlank { "(sans nom)" } ?: "Aucun compte sélectionné",
-                color = scheme.onSurface, fontSize = 18.sp, fontWeight = FontWeight.Bold
-            )
-            if (profile != null) {
-                Text(
-                    "${profile.configType.name} · ${profile.server}:${profile.serverPort}",
-                    color = scheme.onSurfaceVariant, fontSize = 12.sp
-                )
-                Spacer(Modifier.height(4.dp))
-                val latencyText = when {
-                    latency >= 0 -> "$latency ms"
-                    latency == -1L -> "injoignable"
-                    else -> "—"
+        Text("Débit : ↓ ${formatRate(downRate)}   ↑ ${formatRate(upRate)}", color = scheme.onSurfaceVariant, fontSize = 13.sp)
+        Text("Total : ↑ ${formatBytes(sentTotal)}   ↓ ${formatBytes(recvTotal)}", color = scheme.onSurfaceVariant, fontSize = 13.sp)
+        Text(
+            if (isRunning) "Appuie sur le bouton pour te déconnecter." else "Appuie sur le bouton pour te connecter.",
+            color = scheme.onSurfaceVariant, fontSize = 12.sp
+        )
+
+        Spacer(Modifier.height(12.dp))
+        Row(
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(scheme.surfaceContainer)
+                .padding(end = 12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(Modifier.width(5.dp).height(92.dp).background(scheme.primary))
+            Box(
+                Modifier.padding(start = 12.dp).size(54.dp).clip(CircleShape).background(scheme.primary),
+                contentAlignment = Alignment.Center
+            ) { Text("⏱", fontSize = 24.sp) }
+            Column(Modifier.padding(start = 12.dp).weight(1f)) {
+                Text("TEMPS RESTANT", color = scheme.primary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                val txt = when {
+                    expMs <= 0L -> "Non défini"
+                    remaining <= 0L -> "Expiré"
+                    else -> formatRemaining(remaining)
                 }
-                Text(
-                    "Latence : $latencyText   ·   Vitesse : ↑ ${formatRate(upRate)}  ↓ ${formatRate(downRate)}",
-                    color = if (latency >= 0) SbsGreen else SbsRed,
-                    fontSize = 13.sp, fontWeight = FontWeight.SemiBold
-                )
+                val col = if (expMs > 0L && remaining < 2 * 86400000L) SbsRed else scheme.onSurface
+                Text(txt, color = col, fontSize = 22.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
+                Text("Compte : $accountName", color = scheme.onSurfaceVariant, fontSize = 11.sp, maxLines = 1)
             }
+            Box(
+                Modifier.clip(RoundedCornerShape(20.dp)).background(scheme.primary).clickable(onClick = onExpiry)
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                contentAlignment = Alignment.Center
+            ) { Text("AJOUTER\nDU TEMPS", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center) }
         }
 
-        Spacer(Modifier.height(8.dp))
-        val expMs = MmkvManager.decodeSettingsLong(expKey(selectedGuid), 0L)
-        val expText: String
-        var expColor = scheme.onSurface
-        if (expMs <= 0L) {
-            expText = "Non définie (touche ici)"
-        } else {
-            val days = Math.ceil((expMs + 86400000L - System.currentTimeMillis()) / 86400000.0).toLong()
-            expText = when {
-                days < 0 -> "${fmtDate(expMs)} · expiré"
-                days == 0L -> "${fmtDate(expMs)} · expire aujourd'hui"
-                else -> "${fmtDate(expMs)} · reste $days jour(s)"
-            }
-            if (days <= 2) expColor = SbsRed
-        }
-        Column(Modifier.fillMaxWidth().clickable(onClick = onExpiry)) {
-            Card {
-                Text("📆 EXPIRATION DU COMPTE", color = scheme.onSurfaceVariant, fontSize = 11.sp)
-                Spacer(Modifier.height(4.dp))
-                Text(expText, color = expColor, fontSize = 15.sp, fontWeight = FontWeight.Bold)
-            }
-        }
-
-        Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(10.dp))
         Card {
             Text("Consommation", color = scheme.secondary, fontWeight = FontWeight.Bold, fontSize = 13.sp)
             Spacer(Modifier.height(4.dp))
