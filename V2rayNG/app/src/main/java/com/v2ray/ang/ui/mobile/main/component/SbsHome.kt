@@ -428,19 +428,45 @@ private fun parsePackage(text: String): Triple<String, String, Long>? {
 
 private fun isLocked(guid: String?) = MmkvManager.decodeSettingsBool("sbs_lock_" + (guid ?: "all"), false)
 
+/** Put the owner's chosen name into the account link (so the client sees that name). */
+private fun withName(link: String, name: String): String {
+    val l = link.trim()
+    return try {
+        if (l.startsWith("vmess://")) {
+            val raw = l.removePrefix("vmess://").substringBefore("#")
+            val json = org.json.JSONObject(String(android.util.Base64.decode(raw, android.util.Base64.DEFAULT)))
+            json.put("ps", name)
+            "vmess://" + android.util.Base64.encodeToString(json.toString().toByteArray(), android.util.Base64.NO_WRAP)
+        } else {
+            l.substringBefore("#") + "#" + java.net.URLEncoder.encode(name, "UTF-8").replace("+", "%20")
+        }
+    } catch (e: Exception) { l }
+}
+
 private fun applyPending() {
     val p = MmkvManager.decodeSettingsString("sbs_pending", "") ?: ""
     if (p.isEmpty()) return
     val parts = p.split("|", limit = 3)
     val ts = parts.getOrNull(0)?.toLongOrNull()
     val end = parts.getOrNull(1)?.toLongOrNull()
-    if (parts.size < 3 || ts == null || end == null || System.currentTimeMillis() - ts > 300000L) {
+    if (parts.size < 3 || ts == null || end == null || System.currentTimeMillis() - ts > 1800000L) {
         MmkvManager.encodeSettings("sbs_pending", ""); return
     }
-    val guid = MmkvManager.decodeAllServerList().lastOrNull { MmkvManager.decodeServerConfig(it)?.remarks == parts[2] } ?: return
+    val name = parts[2]
+    val before = (MmkvManager.decodeSettingsString("sbs_pending_before", "") ?: "").split(",").toSet()
+    val all = MmkvManager.decodeAllServerList()
+    val guid = all.lastOrNull { it !in before }
+        ?: all.lastOrNull { MmkvManager.decodeServerConfig(it)?.remarks == name }
+        ?: return
+    try {
+        val cfg = MmkvManager.decodeServerConfig(guid)
+        if (cfg != null && cfg.remarks != name) { cfg.remarks = name; MmkvManager.encodeServerConfig(guid, cfg) }
+    } catch (e: Exception) { }
     setExpEnd(guid, end)
     MmkvManager.encodeSettings("sbs_lock_$guid", true)
+    try { MmkvManager.setSelectServer(guid) } catch (e: Exception) { }
     MmkvManager.encodeSettings("sbs_pending", "")
+    MmkvManager.encodeSettings("sbs_pending_before", "")
 }
 
 private fun pinHash(pin: String): String =
@@ -842,7 +868,7 @@ private fun SbsSettingsScreen(onBack: () -> Unit, onAdvanced: () -> Unit) {
             Text("SBS TUNNEL", color = scheme.onSurface, fontWeight = FontWeight.ExtraBold, fontSize = 18.sp)
             Text("Version " + appVersion(context), color = scheme.onSurfaceVariant, fontSize = 13.sp)
             Text("Powered by MIND 🧠 DERIS", color = scheme.primary, fontWeight = FontWeight.ExtraBold, fontSize = 13.sp)
-            Text("que pour la qualité 💥🔥", color = scheme.onSurfaceVariant, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+            Text("QUE POUR LA QUALITÉ 💥🔥", color = scheme.onSurfaceVariant, fontWeight = FontWeight.Bold, fontSize = 13.sp)
             Spacer(Modifier.height(4.dp))
         }
         Spacer(Modifier.height(8.dp))
@@ -1111,6 +1137,7 @@ fun SbsHome(
     var usageWeek by remember { mutableLongStateOf(usageDays(7)) }
     var usageMonthTotal by remember { mutableLongStateOf(usageMonth()) }
     var latency by remember { mutableLongStateOf(-2L) }
+    var connecting by remember { mutableStateOf(false) }
     var ipLocal by remember { mutableStateOf("") }
     var ipVpn by remember { mutableStateOf("") }
     val profile = remember(selectedGuid) { selectedGuid?.let { MmkvManager.decodeServerConfig(it) } }
@@ -1198,7 +1225,18 @@ fun SbsHome(
         }
     }
 
-    val accent = if (isRunning) SbsGreen else SbsRed
+    LaunchedEffect(isRunning) { if (isRunning) connecting = false }
+    LaunchedEffect(connecting) {
+        if (connecting) {
+            delay(25000)
+            if (!isRunning && connecting) {
+                connecting = false
+                logJournal("off", "Échec de la connexion.")
+                journalVer++
+            }
+        }
+    }
+    val accent = if (isRunning) SbsGreen else if (connecting) Color(0xFFFFA000) else SbsRed
     val sessionStart = SbsSession.startMs
     val duration = if (isRunning && sessionStart > 0L) now - sessionStart else 0L
     val accountName = profile?.remarks?.ifBlank { "(sans nom)" } ?: "Aucun compte"
@@ -1354,14 +1392,21 @@ fun SbsHome(
                                         if (isRunning) onToggle()
                                         else if (isLocked(selectedGuid) && expMs > 0L && System.currentTimeMillis() > expMs)
                                             android.widget.Toast.makeText(context, "Abonnement expiré : contacte ton revendeur", android.widget.Toast.LENGTH_LONG).show()
+                                        else if (connecting) { }
                                         else scope.launch {
+                                            connecting = true
                                             logJournal("wait", "Tentative de connexion · ${operatorName(context)}")
                                             journalVer++
                                             val h = profile?.server
                                             val pt = profile?.serverPort?.toIntOrNull()
                                             val ok = h.isNullOrBlank() || pt == null || tcpLatency(h, pt) >= 0L || tcpLatency(h, pt) >= 0L
                                             if (ok) onToggle()
-                                            else android.widget.Toast.makeText(context, "Serveur injoignable : connexion annulée", android.widget.Toast.LENGTH_LONG).show()
+                                            else {
+                                                connecting = false
+                                                logJournal("off", "Serveur injoignable : connexion annulée.")
+                                                journalVer++
+                                                android.widget.Toast.makeText(context, "Serveur injoignable : connexion annulée", android.widget.Toast.LENGTH_LONG).show()
+                                            }
                                         }
                                     },
                                 contentAlignment = Alignment.Center
@@ -1387,13 +1432,13 @@ fun SbsHome(
                             Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(scheme.surfaceContainer).padding(12.dp),
                             horizontalAlignment = Alignment.CenterHorizontally
                         ) {
-                            Text(if (isRunning) "CONNECTÉ" else "NON CONNECTÉ", color = accent, fontSize = 22.sp, fontWeight = FontWeight.ExtraBold)
+                            Text(if (isRunning) "CONNECTÉ" else if (connecting) "Connecting…" else "NON CONNECTÉ", color = accent, fontSize = 22.sp, fontWeight = FontWeight.ExtraBold)
                             Text("Temps de connexion : " + formatDuration(duration), color = scheme.onSurfaceVariant, fontSize = 13.sp)
                         }
                         if (isRunning) {
                             Spacer(Modifier.height(8.dp))
                             Text(
-                                "( que pour la qualité 💥🔥 )",
+                                "( QUE POUR LA QUALITÉ 💥🔥 )",
                                 color = accent, fontSize = 28.sp, lineHeight = 34.sp,
                                 fontWeight = FontWeight.ExtraBold, textAlign = TextAlign.Center
                             )
@@ -1492,8 +1537,9 @@ fun SbsImportDialog(onAction: (MainAction) -> Unit, onDismiss: () -> Unit) {
                     val pk = parsePackage(t)
                     if (pk == null) toast(context, "Fichier client invalide ou modifié")
                     else {
+                        MmkvManager.encodeSettings("sbs_pending_before", MmkvManager.decodeAllServerList().joinToString(","))
                         MmkvManager.encodeSettings("sbs_pending", "${System.currentTimeMillis()}|${pk.third}|${pk.first}")
-                        onAction(MainAction.ImportBatchConfig(pk.second))
+                        onAction(MainAction.ImportBatchConfig(withName(pk.second, pk.first)))
                         toast(context, "Compte ${pk.first} importé")
                     }
                 } else if (t.isNotBlank()) onAction(MainAction.ImportBatchConfig(t))
