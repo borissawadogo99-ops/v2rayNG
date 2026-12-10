@@ -161,6 +161,21 @@ private suspend fun tcpLatency(host: String, port: Int): Long = withContext(Disp
 
 private fun expKey(guid: String?) = "sbs_exp_" + (guid ?: "all")
 
+/** Exact end instant of the subscription (0 = none). Old values (date only) end at the end of that day. */
+private fun expEnd(guid: String?): Long {
+    val v = MmkvManager.decodeSettingsLong(expKey(guid), 0L)
+    if (v <= 0L) return 0L
+    return if (MmkvManager.decodeSettingsBool("sbs_expx_" + (guid ?: "all"), false)) v else v + 86400000L
+}
+
+private fun setExpEnd(guid: String?, endMs: Long) {
+    MmkvManager.encodeSettings(expKey(guid), endMs)
+    MmkvManager.encodeSettings("sbs_expx_" + (guid ?: "all"), endMs > 0L)
+}
+
+private fun fmtDateTime(ms: Long): String =
+    SimpleDateFormat("dd/MM/yyyy 'à' HH:mm", Locale.FRANCE).format(java.util.Date(ms))
+
 private fun fmtDate(ms: Long): String =
     SimpleDateFormat("dd/MM/yyyy", Locale.FRANCE).apply {
         timeZone = java.util.TimeZone.getTimeZone("UTC")
@@ -275,6 +290,8 @@ private fun Section(title: String, content: @Composable () -> Unit) {
 //  SBS TUNNEL : ecrans (menu, journal, abonnement, code, IP Hunter, ...)
 // ============================================================================
 
+private var splashDone = false
+
 private const val WA_NUMBER = "22658158984"
 private const val PAGE_URL = "https://borissawadogo99-ops.github.io/sbs-tunnel/"
 private const val SBS_SECRET = "87dfcec90ba874578015a53c553a9d11"
@@ -374,13 +391,60 @@ private fun checkCode(raw: String): Int {
 }
 
 private fun addDays(guid: String?, days: Int) {
-    val key = expKey(guid)
-    val old = MmkvManager.decodeSettingsLong(key, 0L)
     val now = System.currentTimeMillis()
-    val today = now - now % 86400000L
-    val neu = if (old >= today) old + days * 86400000L else today + (days - 1) * 86400000L
-    MmkvManager.encodeSettings(key, neu)
+    val base = maxOf(expEnd(guid), now)
+    setExpEnd(guid, base + days * 86400000L)
 }
+
+// ---- fichier client (signe) ---------------------------------------------------
+private fun signPayload(payload: String): String {
+    val mac = javax.crypto.Mac.getInstance("HmacSHA256")
+    mac.init(javax.crypto.spec.SecretKeySpec(SBS_SECRET.toByteArray(), "HmacSHA256"))
+    return mac.doFinal(payload.toByteArray()).take(8).joinToString("") { "%02x".format(it) }
+}
+
+private const val B64 = android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP or android.util.Base64.NO_PADDING
+
+private fun makePackage(name: String, link: String, endMs: Long): String {
+    val j = org.json.JSONObject().put("n", name).put("l", link).put("e", endMs)
+    val b = android.util.Base64.encodeToString(j.toString().toByteArray(), B64)
+    return "SBS1:" + b + "." + signPayload(b)
+}
+
+/** name, link, endMs  (null = invalid / modified) */
+private fun parsePackage(text: String): Triple<String, String, Long>? {
+    val t = text.trim()
+    if (!t.startsWith("SBS1:")) return null
+    val body = t.removePrefix("SBS1:")
+    val dot = body.lastIndexOf('.')
+    if (dot < 0) return null
+    val b = body.substring(0, dot)
+    if (signPayload(b) != body.substring(dot + 1)) return null
+    return try {
+        val j = org.json.JSONObject(String(android.util.Base64.decode(b, B64)))
+        Triple(j.getString("n"), j.getString("l"), j.getLong("e"))
+    } catch (e: Exception) { null }
+}
+
+private fun isLocked(guid: String?) = MmkvManager.decodeSettingsBool("sbs_lock_" + (guid ?: "all"), false)
+
+private fun applyPending() {
+    val p = MmkvManager.decodeSettingsString("sbs_pending", "") ?: ""
+    if (p.isEmpty()) return
+    val parts = p.split("|", limit = 3)
+    val ts = parts.getOrNull(0)?.toLongOrNull()
+    val end = parts.getOrNull(1)?.toLongOrNull()
+    if (parts.size < 3 || ts == null || end == null || System.currentTimeMillis() - ts > 300000L) {
+        MmkvManager.encodeSettings("sbs_pending", ""); return
+    }
+    val guid = MmkvManager.decodeAllServerList().lastOrNull { MmkvManager.decodeServerConfig(it)?.remarks == parts[2] } ?: return
+    setExpEnd(guid, end)
+    MmkvManager.encodeSettings("sbs_lock_$guid", true)
+    MmkvManager.encodeSettings("sbs_pending", "")
+}
+
+private fun pinHash(pin: String): String =
+    java.security.MessageDigest.getInstance("SHA-256").digest((pin + SBS_SECRET).toByteArray()).joinToString("") { "%02x".format(it) }
 
 // ---- IP Hunter ---------------------------------------------------------------
 private fun mobileIp(): String = try {
@@ -491,7 +555,7 @@ private fun SbsSubscriptionScreen(
 ) {
     val context = LocalContext.current
     val scheme = MaterialTheme.colorScheme
-    val rem = if (expMs > 0L) expMs + 86400000L - tick else 0L
+    val rem = if (expMs > 0L) expMs - tick else 0L
     val active = expMs > 0L && rem > 0L
     PageScaffold("ABONNEMENT", onBack) {
         Column(
@@ -505,7 +569,7 @@ private fun SbsSubscriptionScreen(
             Spacer(Modifier.height(4.dp))
             Text(if (active) "Il reste " + formatRemaining(rem) else "Aucun temps restant",
                 color = scheme.onSurface, fontSize = 20.sp, fontWeight = FontWeight.ExtraBold)
-            if (expMs > 0L) SbsInfoText("Expire le " + fmtDate(expMs))
+            if (expMs > 0L) SbsInfoText("Expire le " + fmtDateTime(expMs))
         }
         Spacer(Modifier.height(10.dp))
         SoftButton("J'AI UN CODE : L'ACTIVER", onClick = onCode)
@@ -789,6 +853,186 @@ private fun SbsSettingsScreen(onBack: () -> Unit, onAdvanced: () -> Unit) {
 }
 
 @Composable
+private fun SbsOwnerScreen(onBack: () -> Unit) {
+    val context = LocalContext.current
+    val scheme = MaterialTheme.colorScheme
+    var unlocked by remember { mutableStateOf(false) }
+    var pin by remember { mutableStateOf("") }
+    var pin2 by remember { mutableStateOf("") }
+    val stored = MmkvManager.decodeSettingsString("sbs_owner_pin", "") ?: ""
+    var name by remember { mutableStateOf("") }
+    var link by remember { mutableStateOf("") }
+    var endMs by remember { mutableLongStateOf(System.currentTimeMillis() + 30 * 86400000L) }
+    var datePick by remember { mutableStateOf(false) }
+    var timePick by remember { mutableStateOf(false) }
+    var hist by remember { mutableStateOf(MmkvManager.decodeSettingsString("sbs_owner_hist", "") ?: "") }
+    var last by remember { mutableStateOf("") }
+
+    if (!unlocked) {
+        PageScaffold("COIN DU PROPRIÉTAIRE", onBack) {
+            Spacer(Modifier.height(10.dp))
+            Text(if (stored.isEmpty()) "Crée ton code secret (4 à 8 chiffres). Il protège cet espace." else "Entre ton code secret.",
+                color = scheme.onSurface, fontSize = 15.sp, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth())
+            Spacer(Modifier.height(12.dp))
+            OutlinedTextField(value = pin, onValueChange = { pin = it.filter { c -> c.isDigit() }.take(8) },
+                modifier = Modifier.fillMaxWidth(), singleLine = true, label = { Text("Code secret") },
+                visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.NumberPassword))
+            if (stored.isEmpty()) {
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(value = pin2, onValueChange = { pin2 = it.filter { c -> c.isDigit() }.take(8) },
+                    modifier = Modifier.fillMaxWidth(), singleLine = true, label = { Text("Répète le code") },
+                    visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                    keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.NumberPassword))
+            }
+            Spacer(Modifier.height(12.dp))
+            BigButton(if (stored.isEmpty()) "CRÉER LE CODE" else "ENTRER", Modifier.fillMaxWidth()) {
+                if (stored.isEmpty()) {
+                    if (pin.length < 4) toast(context, "Au moins 4 chiffres")
+                    else if (pin != pin2) toast(context, "Les deux codes sont différents")
+                    else { MmkvManager.encodeSettings("sbs_owner_pin", pinHash(pin)); unlocked = true }
+                } else if (pinHash(pin) == stored) unlocked = true
+                else toast(context, "Code incorrect")
+            }
+        }
+        return
+    }
+
+    if (datePick) {
+        val ds = androidx.compose.material3.rememberDatePickerState(
+            initialSelectedDateMillis = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("UTC")).apply {
+                val o = java.util.Calendar.getInstance().apply { timeInMillis = endMs }
+                clear(); set(o.get(java.util.Calendar.YEAR), o.get(java.util.Calendar.MONTH), o.get(java.util.Calendar.DAY_OF_MONTH))
+            }.timeInMillis
+        )
+        androidx.compose.material3.DatePickerDialog(
+            onDismissRequest = { datePick = false },
+            confirmButton = {
+                TextButton(onClick = {
+                    val d = ds.selectedDateMillis
+                    if (d != null) {
+                        val u = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("UTC")).apply { timeInMillis = d }
+                        val c = java.util.Calendar.getInstance().apply {
+                            timeInMillis = endMs
+                            set(u.get(java.util.Calendar.YEAR), u.get(java.util.Calendar.MONTH), u.get(java.util.Calendar.DAY_OF_MONTH))
+                        }
+                        endMs = c.timeInMillis
+                    }
+                    datePick = false
+                }) { Text("OK") }
+            },
+            dismissButton = { TextButton(onClick = { datePick = false }) { Text("Annuler") } }
+        ) { androidx.compose.material3.DatePicker(state = ds) }
+    }
+    if (timePick) {
+        val o = java.util.Calendar.getInstance().apply { timeInMillis = endMs }
+        val ts = androidx.compose.material3.rememberTimePickerState(
+            initialHour = o.get(java.util.Calendar.HOUR_OF_DAY), initialMinute = o.get(java.util.Calendar.MINUTE), is24Hour = true)
+        AlertDialog(
+            onDismissRequest = { timePick = false },
+            title = { Text("Heure de fin") },
+            text = { Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { androidx.compose.material3.TimePicker(state = ts) } },
+            confirmButton = {
+                TextButton(onClick = {
+                    val c = java.util.Calendar.getInstance().apply {
+                        timeInMillis = endMs
+                        set(java.util.Calendar.HOUR_OF_DAY, ts.hour); set(java.util.Calendar.MINUTE, ts.minute); set(java.util.Calendar.SECOND, 0)
+                    }
+                    endMs = c.timeInMillis
+                    timePick = false
+                }) { Text("OK") }
+            },
+            dismissButton = { TextButton(onClick = { timePick = false }) { Text("Annuler") } }
+        )
+    }
+    PageScaffold("COIN DU PROPRIÉTAIRE", onBack) {
+        Card {
+            Text("Créer un fichier client", color = scheme.onSurface, fontSize = 17.sp, fontWeight = FontWeight.ExtraBold)
+            SbsInfoText("Colle le lien du compte, choisis la date et l'heure de fin, puis envoie le fichier au client. Il le colle dans SBS (A · Importer) et son compte s'ouvre avec la date que tu as fixée.")
+            Spacer(Modifier.height(6.dp))
+        }
+        Spacer(Modifier.height(10.dp))
+        OutlinedTextField(value = name, onValueChange = { name = it.replace("|", "/") }, modifier = Modifier.fillMaxWidth(),
+            singleLine = true, label = { Text("Nom du client / du compte") })
+        Spacer(Modifier.height(8.dp))
+        OutlinedTextField(value = link, onValueChange = { link = it }, modifier = Modifier.fillMaxWidth(),
+            minLines = 3, maxLines = 5, label = { Text("Lien du compte (vless://, vmess://…)") })
+        Spacer(Modifier.height(6.dp))
+        SoftButton("COLLER LE LIEN") {
+            try {
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                link = cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty().trim()
+            } catch (e: Exception) { }
+        }
+        Spacer(Modifier.height(10.dp))
+        Text("FIN DE L'ABONNEMENT", color = scheme.primary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+        Text(fmtDateTime(endMs), color = scheme.onSurface, fontSize = 22.sp, fontWeight = FontWeight.ExtraBold)
+        Spacer(Modifier.height(6.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            for (d in listOf(7, 14, 30)) {
+                SoftButton("+$d j", Modifier.weight(1f)) { endMs = System.currentTimeMillis() + d * 86400000L }
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            SoftButton("📅 DATE", Modifier.weight(1f)) { datePick = true }
+            SoftButton("🕙 HEURE", Modifier.weight(1f)) { timePick = true }
+        }
+        Spacer(Modifier.height(12.dp))
+        BigButton("ENREGISTRER ET ENVOYER", Modifier.fillMaxWidth()) {
+            val l = link.trim()
+            if (name.isBlank()) toast(context, "Écris le nom du client")
+            else if (!l.contains("://")) toast(context, "Colle un lien de compte valide")
+            else if (endMs <= System.currentTimeMillis()) toast(context, "Choisis une date dans le futur")
+            else {
+                last = makePackage(name.trim(), l, endMs)
+                val line = "${System.currentTimeMillis()}|${name.trim()}|$endMs|$last"
+                hist = (listOf(line) + hist.split("\n").filter { it.isNotBlank() }).take(50).joinToString("\n")
+                MmkvManager.encodeSettings("sbs_owner_hist", hist)
+                shareText(context, last)
+            }
+        }
+        if (last.isNotEmpty()) {
+            Spacer(Modifier.height(10.dp))
+            Card {
+                Text("✔ Fichier prêt", color = SbsGreen, fontWeight = FontWeight.ExtraBold, fontSize = 15.sp)
+                SbsInfoText(last.take(60) + "…")
+                Spacer(Modifier.height(6.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SoftButton("COPIER", Modifier.weight(1f)) { copyText(context, last) }
+                    SoftButton("ENVOYER", Modifier.weight(1f)) { shareText(context, last) }
+                }
+                Spacer(Modifier.height(4.dp))
+            }
+        }
+        val rows = hist.split("\n").mapNotNull {
+            val q = it.split("|", limit = 4)
+            if (q.size == 4) q else null
+        }
+        if (rows.isNotEmpty()) {
+            Spacer(Modifier.height(14.dp))
+            Text("FICHIERS DÉJÀ CRÉÉS", color = scheme.primary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+            for (q in rows) {
+                Spacer(Modifier.height(6.dp))
+                Card {
+                    Text(q[1], color = scheme.onSurface, fontWeight = FontWeight.ExtraBold, fontSize = 15.sp)
+                    SbsInfoText("Fin : " + fmtDateTime(q[2].toLongOrNull() ?: 0L))
+                    Spacer(Modifier.height(4.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        SoftButton("COPIER", Modifier.weight(1f)) { copyText(context, q[3]) }
+                        SoftButton("ENVOYER", Modifier.weight(1f)) { shareText(context, q[3]) }
+                    }
+                    Spacer(Modifier.height(4.dp))
+                }
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+        SbsInfoText("La date sert d'affichage et de blocage dans l'application. La vraie validité du compte reste celle du serveur : une date plus longue que celle du serveur ne la prolonge pas.")
+    }
+}
+
+@Composable
 private fun DrawerItem(icon: String, label: String, onClick: () -> Unit) {
     Row(
         Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 22.dp, vertical = 15.dp),
@@ -876,7 +1120,12 @@ fun SbsHome(
 
     LaunchedEffect(Unit) {
         tuneNetwork()
-        while (true) { delay(1000); tick = System.currentTimeMillis() }
+        var n = 0
+        while (true) {
+            delay(1000); tick = System.currentTimeMillis()
+            n++
+            if (n % 2 == 0) applyPending()
+        }
     }
 
     LaunchedEffect(isRunning) {
@@ -953,11 +1202,13 @@ fun SbsHome(
     val sessionStart = SbsSession.startMs
     val duration = if (isRunning && sessionStart > 0L) now - sessionStart else 0L
     val accountName = profile?.remarks?.ifBlank { "(sans nom)" } ?: "Aucun compte"
-    val expMs = MmkvManager.decodeSettingsLong(expKey(selectedGuid), 0L)
-    val remaining = if (expMs > 0L) expMs + 86400000L - tick else 0L
+    val expMs = expEnd(selectedGuid)
+    val remaining = if (expMs > 0L) expMs - tick else 0L
 
-    var splash by remember { mutableStateOf(true) }
-    LaunchedEffect(Unit) { delay(1800); splash = false }
+    var splash by remember { mutableStateOf(!splashDone) }
+    LaunchedEffect(Unit) {
+        if (!splashDone) { splashDone = true; delay(1800); splash = false }
+    }
     if (splash) {
         Box(modifier.fillMaxSize().background(scheme.background), contentAlignment = Alignment.Center) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -1008,6 +1259,7 @@ fun SbsHome(
                         shareText(context, "Télécharge SBS TUNNEL : $PAGE_URL")
                     }
                     DrawerItem("🧩", "Espace revendeur") { go("reseller") }
+                    DrawerItem("👑", "Coin du propriétaire") { go("owner") }
                     DrawerItem("⚙", "Paramètres") { go("settings") }
                     DrawerItem("🎧", "Contacter le support") {
                         scope.launch { drawerState.close() }
@@ -1027,6 +1279,7 @@ fun SbsHome(
                     "sub" -> SbsSubscriptionScreen(accountName, expMs, tick, { screen = "home" }, { screen = "code" })
                     "code" -> SbsCodeScreen(selectedGuid) { screen = "sub" }
                     "ip" -> SbsIpHunterScreen { screen = "home" }
+                    "owner" -> SbsOwnerScreen { screen = "home" }
                     "reseller" -> SbsResellerScreen(accountName) { screen = "home" }
                     "settings" -> SbsSettingsScreen({ screen = "home" }, onSettings)
                     else -> Column(
@@ -1099,6 +1352,8 @@ fun SbsHome(
                                     .border(4.dp, Color.White.copy(alpha = 0.85f), CircleShape)
                                     .clickable {
                                         if (isRunning) onToggle()
+                                        else if (isLocked(selectedGuid) && expMs > 0L && System.currentTimeMillis() > expMs)
+                                            android.widget.Toast.makeText(context, "Abonnement expiré : contacte ton revendeur", android.widget.Toast.LENGTH_LONG).show()
                                         else scope.launch {
                                             logJournal("wait", "Tentative de connexion · ${operatorName(context)}")
                                             journalVer++
@@ -1232,7 +1487,16 @@ fun SbsImportDialog(onAction: (MainAction) -> Unit, onDismiss: () -> Unit) {
         },
         confirmButton = {
             Button(onClick = {
-                if (text.isNotBlank()) onAction(MainAction.ImportBatchConfig(text.trim()))
+                val t = text.trim()
+                if (t.startsWith("SBS1:")) {
+                    val pk = parsePackage(t)
+                    if (pk == null) toast(context, "Fichier client invalide ou modifié")
+                    else {
+                        MmkvManager.encodeSettings("sbs_pending", "${System.currentTimeMillis()}|${pk.third}|${pk.first}")
+                        onAction(MainAction.ImportBatchConfig(pk.second))
+                        toast(context, "Compte ${pk.first} importé")
+                    }
+                } else if (t.isNotBlank()) onAction(MainAction.ImportBatchConfig(t))
                 onDismiss()
             }) { Text("Importer") }
         },
@@ -1240,25 +1504,72 @@ fun SbsImportDialog(onAction: (MainAction) -> Unit, onDismiss: () -> Unit) {
     )
 }
 
-/** Calendar for the expiry date of the selected account. */
+/** Generic date + time picker. onPick(null) = clear. */
 @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
-fun SbsExpiryDialog(guid: String?, onDismiss: () -> Unit) {
-    val old = MmkvManager.decodeSettingsLong(expKey(guid), 0L)
-    val state = androidx.compose.material3.rememberDatePickerState(initialSelectedDateMillis = if (old > 0L) old else null)
-    androidx.compose.material3.DatePickerDialog(
-        onDismissRequest = onDismiss,
-        confirmButton = {
-            TextButton(onClick = {
-                state.selectedDateMillis?.let { MmkvManager.encodeSettings(expKey(guid), it) }
-                onDismiss()
-            }) { Text("OK") }
-        },
-        dismissButton = {
-            Row {
-                TextButton(onClick = { MmkvManager.encodeSettings(expKey(guid), 0L); onDismiss() }) { Text("Effacer") }
-                TextButton(onClick = onDismiss) { Text("Annuler") }
+fun SbsDateTimeDialog(initialMs: Long, allowClear: Boolean, onPick: (Long?) -> Unit, onDismiss: () -> Unit) {
+    val oldCal = java.util.Calendar.getInstance().apply { timeInMillis = if (initialMs > 0L) initialMs else System.currentTimeMillis() }
+    var step by remember { mutableIntStateOf(0) }
+    var pickedUtcDay by remember { mutableLongStateOf(0L) }
+    val dateState = androidx.compose.material3.rememberDatePickerState(
+        initialSelectedDateMillis = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("UTC")).apply {
+            clear(); set(oldCal.get(java.util.Calendar.YEAR), oldCal.get(java.util.Calendar.MONTH), oldCal.get(java.util.Calendar.DAY_OF_MONTH))
+        }.timeInMillis
+    )
+    val timeState = androidx.compose.material3.rememberTimePickerState(
+        initialHour = oldCal.get(java.util.Calendar.HOUR_OF_DAY),
+        initialMinute = oldCal.get(java.util.Calendar.MINUTE),
+        is24Hour = true
+    )
+    if (step == 0) {
+        androidx.compose.material3.DatePickerDialog(
+            onDismissRequest = onDismiss,
+            confirmButton = {
+                TextButton(onClick = {
+                    val d = dateState.selectedDateMillis
+                    if (d != null) { pickedUtcDay = d; step = 1 }
+                }) { Text("Suivant : l'heure") }
+            },
+            dismissButton = {
+                Row {
+                    if (allowClear) TextButton(onClick = { onPick(null); onDismiss() }) { Text("Effacer") }
+                    TextButton(onClick = onDismiss) { Text("Annuler") }
+                }
             }
-        }
-    ) { androidx.compose.material3.DatePicker(state = state) }
+        ) { androidx.compose.material3.DatePicker(state = dateState) }
+    } else {
+        AlertDialog(
+            onDismissRequest = onDismiss,
+            title = { Text("Heure de fin") },
+            text = { Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { androidx.compose.material3.TimePicker(state = timeState) } },
+            confirmButton = {
+                TextButton(onClick = {
+                    val u = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("UTC")).apply { timeInMillis = pickedUtcDay }
+                    val c = java.util.Calendar.getInstance().apply {
+                        clear()
+                        set(u.get(java.util.Calendar.YEAR), u.get(java.util.Calendar.MONTH), u.get(java.util.Calendar.DAY_OF_MONTH),
+                            timeState.hour, timeState.minute, 0)
+                    }
+                    onPick(c.timeInMillis)
+                    onDismiss()
+                }) { Text("OK") }
+            },
+            dismissButton = { TextButton(onClick = { step = 0 }) { Text("Retour") } }
+        )
+    }
+}
+
+/** Expiry of the selected account (date + hour). Locked accounts (from a client file) cannot be changed. */
+@Composable
+fun SbsExpiryDialog(guid: String?, onDismiss: () -> Unit) {
+    if (isLocked(guid)) {
+        AlertDialog(
+            onDismissRequest = onDismiss,
+            title = { Text("Date fixée") },
+            text = { Text("La date de fin de ce compte a été fixée par ton revendeur. Pour la prolonger, utilise un code d'activation ou demande un nouveau fichier.") },
+            confirmButton = { TextButton(onClick = onDismiss) { Text("OK") } }
+        )
+        return
+    }
+    SbsDateTimeDialog(expEnd(guid), true, { setExpEnd(guid, it ?: 0L) }, onDismiss)
 }
