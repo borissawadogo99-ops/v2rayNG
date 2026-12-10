@@ -86,6 +86,15 @@ private fun addUsage(bytes: Long) {
     MmkvManager.encodeSettings(key, MmkvManager.decodeSettingsLong(key, 0L) + bytes)
 }
 
+/** Adds to the daily consumption every byte counted since the last sync (no loss when the screen was off). */
+private fun syncUsage() {
+    val uid = Process.myUid()
+    val total = TrafficStats.getUidTxBytes(uid).coerceAtLeast(0L) + TrafficStats.getUidRxBytes(uid).coerceAtLeast(0L)
+    val last = MmkvManager.decodeSettingsLong("sbs_last_total", -1L)
+    if (last >= 0L) addUsage(if (total >= last) total - last else total)
+    MmkvManager.encodeSettings("sbs_last_total", total)
+}
+
 private fun usageDays(days: Int): Long {
     var total = 0L
     for (i in 0 until days) total += MmkvManager.decodeSettingsLong(dayKey(i), 0L)
@@ -602,8 +611,8 @@ private fun SbsSubscriptionScreen(
         Spacer(Modifier.height(10.dp))
         SbsInfoText("Choisissez une offre : WhatsApp s'ouvre avec le message déjà écrit. Le paiement se règle avec le vendeur ; l'application ne gère aucun paiement.")
         Spacer(Modifier.height(10.dp))
-        for ((label, days) in listOf("1 semaine" to 7, "2 semaines" to 14, "3 semaines" to 21, "1 mois" to 30)) {
-            OfferRow(label, "RENOUVELER SUR WHATSAPP") { openWa(context, deviceMsg("renouveler mon abonnement ($label)", accountName)) }
+        for ((label, price) in listOf("1 semaine" to 750, "2 semaines" to 1250, "3 semaines" to 1500, "1 mois" to 2000)) {
+            OfferRow("$label · $price FCFA", "RENOUVELER SUR WHATSAPP") { openWa(context, deviceMsg("renouveler mon abonnement ($label, $price FCFA)", accountName)) }
             Spacer(Modifier.height(8.dp))
         }
         Spacer(Modifier.height(6.dp))
@@ -1182,8 +1191,11 @@ fun SbsHome(
     }
 
     LaunchedEffect(isRunning) {
+        syncUsage()
+        usageToday = usageDays(1); usageWeek = usageDays(7); usageMonthTotal = usageMonth()
         if (!isRunning) {
             delay(2500)
+            syncUsage()
             SbsSession.startMs = 0L
             upRate = 0L; downRate = 0L; sentTotal = 0L; recvTotal = 0L
             now = System.currentTimeMillis()
@@ -1203,7 +1215,7 @@ fun SbsHome(
             val rx = TrafficStats.getUidRxBytes(uid).coerceAtLeast(0L)
             upRate = (tx - lastTx).coerceAtLeast(0L)
             downRate = (rx - lastRx).coerceAtLeast(0L)
-            addUsage(upRate + downRate)
+            syncUsage()
             usageToday = usageDays(1)
             usageWeek = usageDays(7)
             usageMonthTotal = usageMonth()
