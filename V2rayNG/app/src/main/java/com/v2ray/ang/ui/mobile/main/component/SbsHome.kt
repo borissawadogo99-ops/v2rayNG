@@ -87,11 +87,30 @@ private fun addUsage(bytes: Long) {
 }
 
 /** Adds to the daily consumption every byte counted since the last sync (no loss when the screen was off). */
+/** Le trafic du tunnel traverse 3 fois le compteur de l'appli (réseau + boucle locale x2) : on divise pour obtenir la vraie consommation. */
+private const val LOOP = 3L
+
+private fun socksPort(): Int = try {
+    (MmkvManager.decodeSettingsString("pref_socks_port", "10808") ?: "10808").toIntOrNull() ?: 10808
+} catch (e: Exception) { 10808 }
+
+/** Test réel : une requête passe par le tunnel (SOCKS local). Sert aussi de keep-alive. */
+private fun tunnelAlive(): Boolean = try {
+    val proxy = java.net.Proxy(java.net.Proxy.Type.SOCKS, java.net.InetSocketAddress("127.0.0.1", socksPort()))
+    val c = java.net.URL("https://www.gstatic.com/generate_204").openConnection(proxy) as java.net.HttpURLConnection
+    c.connectTimeout = 8000
+    c.readTimeout = 8000
+    c.useCaches = false
+    val code = c.responseCode
+    c.disconnect()
+    code in 200..399
+} catch (e: Exception) { false }
+
 private fun syncUsage() {
     val uid = Process.myUid()
     val total = TrafficStats.getUidTxBytes(uid).coerceAtLeast(0L) + TrafficStats.getUidRxBytes(uid).coerceAtLeast(0L)
     val last = MmkvManager.decodeSettingsLong("sbs_last_total", -1L)
-    if (last >= 0L) addUsage(if (total >= last) total - last else total)
+    if (last >= 0L) addUsage((if (total >= last) total - last else total) / LOOP)
     MmkvManager.encodeSettings("sbs_last_total", total)
 }
 
@@ -1155,6 +1174,15 @@ fun SbsHome(
     androidx.activity.compose.BackHandler(enabled = screen != "home") { screen = "home" }
 
     LaunchedEffect(Unit) {
+        if (MmkvManager.decodeSettingsLong("sbs_usage_fix10", 0L) == 0L) {
+            for (i in 0 until 40) {
+                val k = dayKey(i)
+                val v = MmkvManager.decodeSettingsLong(k, 0L)
+                if (v > 0L) MmkvManager.encodeSettings(k, v / 3L)
+            }
+            MmkvManager.encodeSettings("sbs_usage_fix10", 1L)
+            usageToday = usageDays(1); usageWeek = usageDays(7); usageMonthTotal = usageMonth()
+        }
         tuneNetwork()
         var n = 0
         while (true) {
@@ -1213,16 +1241,16 @@ fun SbsHome(
             delay(1000)
             val tx = TrafficStats.getUidTxBytes(uid).coerceAtLeast(0L)
             val rx = TrafficStats.getUidRxBytes(uid).coerceAtLeast(0L)
-            upRate = (tx - lastTx).coerceAtLeast(0L)
-            downRate = (rx - lastRx).coerceAtLeast(0L)
+            upRate = (tx - lastTx).coerceAtLeast(0L) / LOOP
+            downRate = (rx - lastRx).coerceAtLeast(0L) / LOOP
             syncUsage()
             usageToday = usageDays(1)
             usageWeek = usageDays(7)
             usageMonthTotal = usageMonth()
             lastTx = tx
             lastRx = rx
-            sentTotal = (tx - SbsSession.baseTx).coerceAtLeast(0L)
-            recvTotal = (rx - SbsSession.baseRx).coerceAtLeast(0L)
+            sentTotal = (tx - SbsSession.baseTx).coerceAtLeast(0L) / LOOP
+            recvTotal = (rx - SbsSession.baseRx).coerceAtLeast(0L) / LOOP
             now = System.currentTimeMillis()
         }
     }
@@ -1238,6 +1266,40 @@ fun SbsHome(
     }
 
     LaunchedEffect(isRunning) { if (isRunning) connecting = false }
+
+    val runningState = androidx.compose.runtime.rememberUpdatedState(isRunning)
+    var restarts by remember { mutableIntStateOf(0) }
+    LaunchedEffect(isRunning) {
+        if (!isRunning) return@LaunchedEffect
+        var fails = 0
+        delay(25000)
+        while (true) {
+            val ok = withContext(Dispatchers.IO) { tunnelAlive() }
+            if (ok) {
+                fails = 0
+                restarts = 0
+            } else fails++
+            if (fails >= 3) {
+                if (restarts >= 3) {
+                    logJournal("off", "Connexion indisponible : le serveur ne répond plus. Vérifie ton abonnement ou change de compte.")
+                    journalVer++
+                    return@LaunchedEffect
+                }
+                restarts++
+                logJournal("off", "Connexion bloquée détectée. Reconnexion automatique ($restarts/3)…")
+                journalVer++
+                scope.launch {
+                    onToggle()
+                    var w = 0
+                    while (runningState.value && w < 30) { delay(500); w++ }
+                    delay(2000)
+                    onToggle()
+                }
+                return@LaunchedEffect
+            }
+            delay(20000)
+        }
+    }
     LaunchedEffect(connecting) {
         if (connecting) {
             delay(25000)
