@@ -1474,7 +1474,7 @@ fun SbsHome(
                                             val h = profile?.server
                                             val pt = profile?.serverPort?.toIntOrNull()
                                             val ok = h.isNullOrBlank() || pt == null || tcpLatency(h, pt) >= 0L || tcpLatency(h, pt) >= 0L
-                                            if (ok) onToggle()
+                                            if (ok) { ensurePin(selectedGuid); onToggle() }
                                             else {
                                                 connecting = false
                                                 logJournal("off", "Serveur injoignable : connexion annulée.")
@@ -1692,4 +1692,23 @@ fun SbsExpiryDialog(guid: String?, onDismiss: () -> Unit) {
         return
     }
     SbsDateTimeDialog(expEnd(guid), true, { setExpEnd(guid, it ?: 0L) }, onDismiss)
+}
+
+
+/** Comme le bouton « Fetch certificate fingerprint » : remplit l'empreinte SHA-256 du certificat si elle est vide (sinon la connexion ne passe pas). */
+private suspend fun ensurePin(guid: String?) {
+  withContext(Dispatchers.IO) {
+    try {
+        val g = guid ?: return@withContext
+        val p = MmkvManager.decodeServerConfig(g) ?: return@withContext
+        if (p.security != com.v2ray.ang.AppConfig.TLS || !p.pinnedCA256.isNullOrBlank()) return@withContext
+        val sha = com.v2ray.ang.handler.CertificateFingerprintManager.fetchForManualFill(p)
+        if (!sha.isNullOrBlank()) {
+            p.pinnedCA256 = sha
+            MmkvManager.encodeServerConfig(g, p)
+            logJournal("wait", "Certificat du serveur enregistré automatiquement.")
+        }
+        Unit
+    } catch (e: Exception) { Unit }
+  }
 }
