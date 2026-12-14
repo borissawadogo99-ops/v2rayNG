@@ -433,8 +433,38 @@ private fun signPayload(payload: String): String {
 
 private const val B64 = android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP or android.util.Base64.NO_PADDING
 
-private fun makePackage(name: String, link: String, endMs: Long): String {
-    val j = org.json.JSONObject().put("n", name).put("l", link).put("e", endMs)
+private fun devKey(dev: String): ByteArray =
+    java.security.MessageDigest.getInstance("SHA-256").digest((SBS_SECRET + ":" + dev.trim().uppercase()).toByteArray())
+
+private fun encForDevice(plain: String, dev: String): String {
+    val iv = ByteArray(12).also { java.security.SecureRandom().nextBytes(it) }
+    val c = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+    c.init(javax.crypto.Cipher.ENCRYPT_MODE, javax.crypto.spec.SecretKeySpec(devKey(dev), "AES"), javax.crypto.spec.GCMParameterSpec(128, iv))
+    return android.util.Base64.encodeToString(iv + c.doFinal(plain.toByteArray()), B64)
+}
+
+private fun decForDevice(data: String, dev: String): String? = try {
+    val raw = android.util.Base64.decode(data, B64)
+    val c = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+    c.init(javax.crypto.Cipher.DECRYPT_MODE, javax.crypto.spec.SecretKeySpec(devKey(dev), "AES"), javax.crypto.spec.GCMParameterSpec(128, raw.copyOfRange(0, 12)))
+    String(c.doFinal(raw, 12, raw.size - 12))
+} catch (e: Exception) { null }
+
+/** ID du telephone auquel le fichier est reserve ("" = libre, null = fichier invalide ou modifie). */
+private fun packageDevice(text: String): String? {
+    val t = text.trim()
+    if (!t.startsWith("SBS1:")) return null
+    val body = t.removePrefix("SBS1:")
+    val dot = body.lastIndexOf('.')
+    if (dot < 0) return null
+    val b = body.substring(0, dot)
+    if (signPayload(b) != body.substring(dot + 1)) return null
+    return try { org.json.JSONObject(String(android.util.Base64.decode(b, B64))).optString("d", "") } catch (e: Exception) { null }
+}
+
+private fun makePackage(name: String, link: String, endMs: Long, dev: String = ""): String {
+    val j = org.json.JSONObject().put("n", name).put("e", endMs)
+    if (dev.isBlank()) j.put("l", link) else j.put("d", dev.trim().uppercase()).put("x", encForDevice(link, dev))
     val b = android.util.Base64.encodeToString(j.toString().toByteArray(), B64)
     return "SBS1:" + b + "." + signPayload(b)
 }
@@ -450,7 +480,8 @@ private fun parsePackage(text: String): Triple<String, String, Long>? {
     if (signPayload(b) != body.substring(dot + 1)) return null
     return try {
         val j = org.json.JSONObject(String(android.util.Base64.decode(b, B64)))
-        Triple(j.getString("n"), j.getString("l"), j.getLong("e"))
+        val link = if (j.has("x")) (decForDevice(j.getString("x"), deviceId()) ?: return null) else j.getString("l")
+        Triple(j.getString("n"), link, j.getLong("e"))
     } catch (e: Exception) { null }
 }
 
@@ -843,10 +874,12 @@ private fun SbsJournalScreen(onClear: () -> Unit, ver: Int) {
 }
 
 @Composable
-private fun SbsSettingsScreen(onBack: () -> Unit, onAdvanced: () -> Unit) {
+private fun SbsSettingsScreen(onBack: () -> Unit, onAdvanced: () -> Unit, onGo: (String) -> Unit) {
     val context = LocalContext.current
     val scheme = MaterialTheme.colorScheme
     val paletteIndex by ThemeManager.sbsPalette.collectAsState()
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    var fastDns by remember { mutableStateOf(MmkvManager.decodeSettingsBool(com.v2ray.ang.AppConfig.PREF_LOCAL_DNS_ENABLED, false)) }
     var dlg by remember { mutableStateOf("") }
     if (dlg.isNotEmpty()) {
         AlertDialog(
@@ -884,11 +917,48 @@ private fun SbsSettingsScreen(onBack: () -> Unit, onAdvanced: () -> Unit) {
         Spacer(Modifier.height(14.dp))
         Text("CONNEXION", color = scheme.primary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(4.dp))
+        SoftButton("Mode rapide (DNS local) · " + (if (fastDns) "Activé" else "Désactivé")) {
+            fastDns = !fastDns
+            MmkvManager.encodeSettings(com.v2ray.ang.AppConfig.PREF_LOCAL_DNS_ENABLED, fastDns)
+            toast(context, if (fastDns) "Mode rapide activé · reconnecte le VPN" else "Mode rapide désactivé · reconnecte le VPN")
+        }
+        Spacer(Modifier.height(8.dp))
         SoftButton("Réglages VPN Android (avancés)", onClick = onAdvanced)
         Spacer(Modifier.height(14.dp))
         Text("OUTILS", color = scheme.primary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(4.dp))
+        SoftButton("Mettre à jour les serveurs") {
+            scope.launch {
+                toast(context, "Mise à jour des serveurs…")
+                val res = withContext(Dispatchers.IO) {
+                    try { com.v2ray.ang.handler.AngConfigManager.updateConfigViaSubAll() } catch (e: Exception) { null }
+                }
+                val msg = if (res == null) "Mise à jour impossible"
+                    else if (res.successCount + res.failureCount == 0) "Aucun abonnement de serveurs : tes comptes s'ajoutent par lien (menu Importer)"
+                    else if (res.failureCount > 0) "Terminé : " + res.configCount + " serveurs, " + res.failureCount + " échec(s)"
+                    else res.configCount.toString() + " serveurs mis à jour"
+                toast(context, msg)
+            }
+        }
+        Spacer(Modifier.height(8.dp))
         SoftButton("Rechercher une mise à jour") { openUrl(context, PAGE_URL) }
+        Spacer(Modifier.height(8.dp))
+        SoftButton("Espace revendeur") { onGo("reseller") }
+        Spacer(Modifier.height(14.dp))
+        Text("COMPTE", color = scheme.primary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+        Spacer(Modifier.height(4.dp))
+        Box(Modifier.clickable { copyText(context, deviceId()); toast(context, "Identifiant copié") }) {
+            Card {
+                Text("🆔 Mon ID appareil", color = scheme.onSurface, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                Text(deviceId() + " · touche pour copier", color = scheme.onSurfaceVariant, fontSize = 13.sp)
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        SoftButton("💳 Abonnement · tarifs et durées") { onGo("sub") }
+        Spacer(Modifier.height(8.dp))
+        SoftButton("🔧 Diagnostic moteur") { onGo("diag") }
+        Spacer(Modifier.height(8.dp))
+        SoftButton("🔐 Réglage · réservé à l'administrateur") { onGo("owner") }
         Spacer(Modifier.height(14.dp))
         Text("À PROPOS", color = scheme.primary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(4.dp))
@@ -921,6 +991,8 @@ private fun SbsOwnerScreen(onBack: () -> Unit) {
     var timePick by remember { mutableStateOf(false) }
     var hist by remember { mutableStateOf(MmkvManager.decodeSettingsString("sbs_owner_hist", "") ?: "") }
     var last by remember { mutableStateOf("") }
+    var dev by remember { mutableStateOf("") }
+    var lastDev by remember { mutableStateOf("") }
 
     if (!unlocked) {
         PageScaffold("COIN DU PROPRIÉTAIRE", onBack) {
@@ -1013,6 +1085,12 @@ private fun SbsOwnerScreen(onBack: () -> Unit) {
         OutlinedTextField(value = link, onValueChange = { link = it }, modifier = Modifier.fillMaxWidth(),
             minLines = 3, maxLines = 5, label = { Text("Lien du compte (vless://, vmess://…)") })
         Spacer(Modifier.height(6.dp))
+        Spacer(Modifier.height(8.dp))
+        OutlinedTextField(value = dev, onValueChange = { dev = it.uppercase().filter { c -> c.isLetterOrDigit() || c == '-' }.take(17) },
+            modifier = Modifier.fillMaxWidth(), singleLine = true,
+            label = { Text("ID appareil du client (facultatif)") })
+        SbsInfoText("🔒 Si tu remplis l'ID, le fichier ne marche que sur ce téléphone : le client ne peut pas le partager. Il trouve son ID dans Paramètres → Mon ID appareil.")
+        Spacer(Modifier.height(6.dp))
         SoftButton("COLLER LE LIEN") {
             try {
                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -1039,9 +1117,11 @@ private fun SbsOwnerScreen(onBack: () -> Unit) {
             if (name.isBlank()) toast(context, "Écris le nom du client")
             else if (!l.contains("://")) toast(context, "Colle un lien de compte valide")
             else if (endMs <= System.currentTimeMillis()) toast(context, "Choisis une date dans le futur")
+            else if (dev.isNotBlank() && dev.length != 17) toast(context, "ID appareil incomplet (format XXXXX-XXXXX-XXXXX)")
             else {
-                last = makePackage(name.trim(), l, endMs)
-                val line = "${System.currentTimeMillis()}|${name.trim()}|$endMs|$last"
+                last = makePackage(name.trim(), l, endMs, dev)
+                lastDev = dev
+                val line = "${System.currentTimeMillis()}|${name.trim()}" + (if (dev.isNotBlank()) " 🔒" else "") + "|$endMs|$last"
                 hist = (listOf(line) + hist.split("\n").filter { it.isNotBlank() }).take(50).joinToString("\n")
                 MmkvManager.encodeSettings("sbs_owner_hist", hist)
                 shareText(context, last)
@@ -1051,6 +1131,7 @@ private fun SbsOwnerScreen(onBack: () -> Unit) {
             Spacer(Modifier.height(10.dp))
             Card {
                 Text("✔ Fichier prêt", color = SbsGreen, fontWeight = FontWeight.ExtraBold, fontSize = 15.sp)
+                if (lastDev.isNotBlank()) SbsInfoText("🔒 Réservé au téléphone " + lastDev)
                 SbsInfoText(last.take(60) + "…")
                 Spacer(Modifier.height(6.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1153,6 +1234,9 @@ fun SbsHome(
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     val scheme = MaterialTheme.colorScheme
     var screen by remember { mutableStateOf("home") }
+    var selOv by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(selectedGuid) { selOv = null }
+    val selGuid = selOv ?: selectedGuid
     var journalVer by remember { mutableIntStateOf(0) }
     var tick by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
@@ -1168,7 +1252,7 @@ fun SbsHome(
     var connecting by remember { mutableStateOf(false) }
     var ipLocal by remember { mutableStateOf("") }
     var ipVpn by remember { mutableStateOf("") }
-    val profile = remember(selectedGuid) { selectedGuid?.let { MmkvManager.decodeServerConfig(it) } }
+    val profile = remember(selGuid) { selGuid?.let { MmkvManager.decodeServerConfig(it) } }
     val drawerState = androidx.compose.material3.rememberDrawerState(androidx.compose.material3.DrawerValue.Closed)
 
     androidx.activity.compose.BackHandler(enabled = screen != "home") { screen = "home" }
@@ -1255,7 +1339,7 @@ fun SbsHome(
         }
     }
 
-    LaunchedEffect(selectedGuid) {
+    LaunchedEffect(selGuid) {
         val host = profile?.server
         val port = profile?.serverPort?.toIntOrNull()
         if (host.isNullOrBlank() || port == null) { latency = -2L; return@LaunchedEffect }
@@ -1314,7 +1398,7 @@ fun SbsHome(
     val sessionStart = SbsSession.startMs
     val duration = if (isRunning && sessionStart > 0L) now - sessionStart else 0L
     val accountName = profile?.remarks?.ifBlank { "(sans nom)" } ?: "Aucun compte"
-    val expMs = expEnd(selectedGuid)
+    val expMs = expEnd(selGuid)
     val remaining = if (expMs > 0L) expMs - tick else 0L
 
     var splash by remember { mutableStateOf(!splashDone) }
@@ -1373,6 +1457,7 @@ fun SbsHome(
                     DrawerItem("🧩", "Espace revendeur") { go("reseller") }
                     DrawerItem("👑", "Coin du propriétaire") { go("owner") }
                     DrawerItem("⚙", "Paramètres") { go("settings") }
+                    DrawerItem("🔧", "Diagnostic moteur") { go("diag") }
                     DrawerItem("🎧", "Contacter le support") {
                         scope.launch { drawerState.close() }
                         openWa(context, "Bonjour, j'ai besoin d'aide avec SBS TUNNEL.")
@@ -1389,11 +1474,24 @@ fun SbsHome(
                         onClear = { MmkvManager.encodeSettings("sbs_journal", ""); journalVer++ }, ver = journalVer)
                     "guide" -> SbsGuideScreen { screen = "home" }
                     "sub" -> SbsSubscriptionScreen(accountName, expMs, tick, { screen = "home" }, { screen = "code" })
-                    "code" -> SbsCodeScreen(selectedGuid) { screen = "sub" }
+                    "code" -> SbsCodeScreen(selGuid) { screen = "sub" }
                     "ip" -> SbsIpHunterScreen { screen = "home" }
                     "owner" -> SbsOwnerScreen { screen = "home" }
                     "reseller" -> SbsResellerScreen(accountName) { screen = "home" }
-                    "settings" -> SbsSettingsScreen({ screen = "home" }, onSettings)
+                    "settings" -> SbsSettingsScreen({ screen = "home" }, onSettings, { screen = it })
+                    "network" -> SbsNetworkScreen(
+                        isRunning, selGuid,
+                        { g ->
+                            MmkvManager.setSelectServer(g)
+                            selOv = g
+                            logJournal("ok", "Réseau choisi : " + (MmkvManager.decodeServerConfig(g)?.remarks ?: ""))
+                            journalVer++
+                            screen = "home"
+                        },
+                        { screen = "home"; onAccounts() },
+                        { screen = "home" }
+                    )
+                    "diag" -> SbsDiagScreen(isRunning, selGuid) { screen = "home" }
                     else -> Column(
                         modifier = Modifier
                             .fillMaxSize()
@@ -1434,7 +1532,7 @@ fun SbsHome(
                         }
 
                         Spacer(Modifier.height(10.dp))
-                        Box(Modifier.clickable(onClick = onAccounts)) {
+                        Box(Modifier.clickable { screen = "network" }) {
                             Section("RÉSEAU  ›") {
                                 Text(operatorName(context), color = scheme.onSurface, fontSize = 20.sp, fontWeight = FontWeight.ExtraBold)
                                 Text(
@@ -1464,7 +1562,7 @@ fun SbsHome(
                                     .border(4.dp, Color.White.copy(alpha = 0.85f), CircleShape)
                                     .clickable {
                                         if (isRunning) onToggle()
-                                        else if (isLocked(selectedGuid) && expMs > 0L && System.currentTimeMillis() > expMs)
+                                        else if (isLocked(selGuid) && expMs > 0L && System.currentTimeMillis() > expMs)
                                             android.widget.Toast.makeText(context, "Abonnement expiré : contacte ton revendeur", android.widget.Toast.LENGTH_LONG).show()
                                         else if (connecting) { }
                                         else scope.launch {
@@ -1474,7 +1572,7 @@ fun SbsHome(
                                             val h = profile?.server
                                             val pt = profile?.serverPort?.toIntOrNull()
                                             val ok = h.isNullOrBlank() || pt == null || tcpLatency(h, pt) >= 0L || tcpLatency(h, pt) >= 0L
-                                            if (ok) { ensurePin(selectedGuid); onToggle() }
+                                            if (ok) { ensurePin(selGuid); onToggle() }
                                             else {
                                                 connecting = false
                                                 logJournal("off", "Serveur injoignable : connexion annulée.")
@@ -1608,8 +1706,10 @@ fun SbsImportDialog(onAction: (MainAction) -> Unit, onDismiss: () -> Unit) {
             Button(onClick = {
                 val t = text.trim()
                 if (t.startsWith("SBS1:")) {
-                    val pk = parsePackage(t)
-                    if (pk == null) toast(context, "Fichier client invalide ou modifié")
+                    val bound = packageDevice(t)
+                    val other = bound != null && bound.isNotBlank() && bound.trim().uppercase() != deviceId().uppercase()
+                    val pk = if (other) null else parsePackage(t)
+                    if (pk == null) toast(context, if (other) "Ce fichier est réservé à un autre téléphone" else "Fichier client invalide ou modifié")
                     else {
                         MmkvManager.encodeSettings("sbs_pending_before", MmkvManager.decodeAllServerList().joinToString(","))
                         MmkvManager.encodeSettings("sbs_pending", "${System.currentTimeMillis()}|${pk.third}|${pk.first}")
@@ -1711,4 +1811,148 @@ private suspend fun ensurePin(guid: String?) {
         Unit
     } catch (e: Exception) { Unit }
   }
+}
+
+// ====================== FIX14 : réseau, diagnostic ======================
+private data class NetOpt(val key: String, val label: String, val color: Color)
+
+private val NET_OPTS = listOf(
+    NetOpt("orange", "Orange", Color(0xFFFF7900)),
+    NetOpt("moov", "Moov", Color(0xFF0B5CAD)),
+    NetOpt("telecel", "Telecel", Color(0xFFE30613)),
+)
+
+private fun netOfRemarks(r: String?): String? {
+    val t = (r ?: "").lowercase()
+    return NET_OPTS.firstOrNull { t.contains(it.key) }?.key
+}
+
+@Composable
+private fun SbsNetworkScreen(
+    isRunning: Boolean,
+    selectedGuid: String?,
+    onPick: (String) -> Unit,
+    onAccounts: () -> Unit,
+    onBack: () -> Unit
+) {
+    val context = LocalContext.current
+    val scheme = MaterialTheme.colorScheme
+    val guids = remember { MmkvManager.decodeAllServerList() }
+    val byNet = remember(guids) {
+        val m = HashMap<String, String>()
+        for (g in guids) {
+            val n = netOfRemarks(MmkvManager.decodeServerConfig(g)?.remarks)
+            if (n != null && !m.containsKey(n)) m[n] = g
+        }
+        m
+    }
+    val current = netOfRemarks(selectedGuid?.let { MmkvManager.decodeServerConfig(it)?.remarks })
+    val sim = netOfRemarks(operatorName(context))
+    PageScaffold("CHOISIR UN RÉSEAU", onBack) {
+        Spacer(Modifier.height(8.dp))
+        for (o in NET_OPTS) {
+            val guid = byNet[o.key]
+            val available = guid != null || (byNet.isEmpty() && o.key == sim)
+            val selected = if (current != null) current == o.key else (byNet.isEmpty() && o.key == sim)
+            Row(
+                Modifier.fillMaxWidth().padding(vertical = 6.dp)
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(scheme.surfaceContainer)
+                    .border(if (selected) 2.dp else 0.dp, scheme.primary, RoundedCornerShape(18.dp))
+                    .clickable {
+                        if (!available) toast(context, o.label + " : non inclus dans votre abonnement")
+                        else if (isRunning) toast(context, "Déconnecte d'abord le VPN, puis change de réseau")
+                        else if (guid != null) onPick(guid)
+                    }
+                    .padding(14.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    Modifier.size(54.dp).clip(RoundedCornerShape(12.dp)).background(if (available) o.color else Color.Gray),
+                    contentAlignment = Alignment.Center
+                ) { Text(o.label.lowercase(), color = Color.White, fontWeight = FontWeight.ExtraBold, fontSize = 12.sp) }
+                Column(Modifier.padding(start = 14.dp).weight(1f)) {
+                    Text(o.label.uppercase(), color = if (available) scheme.onSurface else scheme.onSurfaceVariant,
+                        fontSize = 17.sp, fontWeight = FontWeight.ExtraBold)
+                    Text(if (available) "Xray/V2Ray" else "Non inclus dans votre abonnement",
+                        color = scheme.onSurfaceVariant, fontSize = 12.sp)
+                }
+                Text(if (selected) "✔" else "○", color = if (selected) scheme.primary else scheme.onSurfaceVariant,
+                    fontSize = 22.sp, fontWeight = FontWeight.Bold)
+            }
+        }
+        Spacer(Modifier.height(14.dp))
+        SbsInfoText("Un réseau est disponible quand tu as un compte dont le nom contient « Orange », « Moov » ou « Telecel ». Importe un compte pour l'activer.")
+        Spacer(Modifier.height(10.dp))
+        SoftButton("MES COMPTES", onClick = onAccounts)
+    }
+}
+
+@Composable
+private fun SbsDiagScreen(isRunning: Boolean, selectedGuid: String?, onBack: () -> Unit) {
+    val context = LocalContext.current
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    val profile = remember(selectedGuid) { selectedGuid?.let { MmkvManager.decodeServerConfig(it) } }
+    val core = remember { try { com.v2ray.ang.core.CoreNativeManager.getLibVersion() } catch (e: Exception) { "Unknown" } }
+    val tun = remember {
+        try { java.io.File(context.applicationInfo.nativeLibraryDir).list()?.any { it.contains("hev") } == true }
+        catch (e: Exception) { false }
+    }
+    var result by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    val pin = profile?.pinnedCA256
+    val dnsOn = MmkvManager.decodeSettingsBool(com.v2ray.ang.AppConfig.PREF_LOCAL_DNS_ENABLED, false)
+    val lines = listOf(
+        "Moteur Xray" to (if (core != "Unknown") "✔ détecté · $core" else "✘ introuvable"),
+        "Moteur tunnel" to (if (tun) "✔ présent" else "? non vérifiable"),
+        "VPN" to (if (isRunning) "Connecté" else "Déconnecté"),
+        "Compte" to (profile?.remarks ?: "Aucun compte"),
+        "Type" to (profile?.configType?.name ?: "—"),
+        "Serveur" to (if (profile != null) (profile.server ?: "") + ":" + (profile.serverPort ?: "") else "—"),
+        "Transport" to ((profile?.network ?: "—") + " / " + (profile?.security ?: "aucune")),
+        "Certificat" to (if (profile?.security != "tls") "sans objet" else if (pin.isNullOrBlank()) "vide (rempli à la prochaine connexion)" else "enregistré"),
+        "Réseau" to (networkType(context) + " · " + operatorName(context)),
+        "DNS local" to (if (dnsOn) "Activé" else "Désactivé"),
+        "Port SOCKS" to socksPort().toString(),
+        "Android" to (android.os.Build.VERSION.RELEASE + " (API " + android.os.Build.VERSION.SDK_INT + ")"),
+        "Application" to appVersion(context),
+    )
+    PageScaffold("DIAGNOSTIC MOTEUR", onBack) {
+        Spacer(Modifier.height(6.dp))
+        Card {
+            for ((k, v) in lines) InfoRow(k, v)
+        }
+        Spacer(Modifier.height(12.dp))
+        GreenButton(if (busy) "TEST EN COURS…" else "TESTER LE TUNNEL") {
+            if (busy) return@GreenButton
+            if (!isRunning) { toast(context, "Connecte d'abord le VPN"); return@GreenButton }
+            scope.launch {
+                busy = true
+                val ok = withContext(Dispatchers.IO) { tunnelAlive() }
+                result = if (ok) "✔ Le tunnel transporte du trafic."
+                else "✘ Connecté, mais rien ne passe. Vérifie le compte (expiré ?), le réseau choisi, et le certificat."
+                busy = false
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        SoftButton("TESTER LE SERVEUR") {
+            val h = profile?.server
+            val p = profile?.serverPort?.toIntOrNull()
+            if (h.isNullOrBlank() || p == null) { toast(context, "Aucun compte choisi"); return@SoftButton }
+            scope.launch {
+                val ms = tcpLatency(h, p)
+                result = if (ms >= 0L) "✔ Serveur joignable : $ms ms" else "✘ Serveur injoignable"
+            }
+        }
+        if (result.isNotEmpty()) {
+            Spacer(Modifier.height(10.dp))
+            Card { Text(result, color = MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.Bold, fontSize = 14.sp) }
+        }
+        Spacer(Modifier.height(8.dp))
+        SoftButton("COPIER LE RAPPORT (pour le support)") {
+            val txt = lines.joinToString("\n") { it.first + " : " + it.second } + (if (result.isNotEmpty()) "\nTest : $result" else "")
+            copyText(context, txt)
+            toast(context, "Rapport copié")
+        }
+    }
 }
