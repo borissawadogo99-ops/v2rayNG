@@ -462,8 +462,28 @@ private fun packageDevice(text: String): String? {
     return try { org.json.JSONObject(String(android.util.Base64.decode(b, B64))).optString("d", "") } catch (e: Exception) { null }
 }
 
-private fun makePackage(name: String, link: String, endMs: Long, dev: String = ""): String {
+private fun hostOfLink(link: String): String = try {
+    if (link.startsWith("vmess://")) org.json.JSONObject(String(android.util.Base64.decode(link.removePrefix("vmess://").substringBefore("#").trim(), android.util.Base64.DEFAULT))).optString("add")
+    else java.net.URI(link.trim().substringBefore("#")).host ?: ""
+} catch (e: Exception) { "" }
+
+private fun addHiddenHost(host: String) {
+    if (host.isBlank()) return
+    val cur = (MmkvManager.decodeSettingsString("sbs_hidden_hosts", "") ?: "").split(",").filter { it.isNotBlank() }.toSet()
+    MmkvManager.encodeSettings("sbs_hidden_hosts", (cur + host).joinToString(","))
+}
+
+private fun isHiddenHost(host: String?): Boolean =
+    !host.isNullOrBlank() && (MmkvManager.decodeSettingsString("sbs_hidden_hosts", "") ?: "").split(",").contains(host)
+
+private fun packageHide(text: String): Boolean = try {
+    val body = text.trim().removePrefix("SBS1:")
+    org.json.JSONObject(String(android.util.Base64.decode(body.substring(0, body.lastIndexOf('.')), B64))).optInt("h", 0) == 1
+} catch (e: Exception) { false }
+
+private fun makePackage(name: String, link: String, endMs: Long, dev: String = "", hide: Boolean = false): String {
     val j = org.json.JSONObject().put("n", name).put("e", endMs)
+    if (hide) j.put("h", 1)
     if (dev.isBlank()) j.put("l", link) else j.put("d", dev.trim().uppercase()).put("x", encForDevice(link, dev))
     val b = android.util.Base64.encodeToString(j.toString().toByteArray(), B64)
     return "SBS1:" + b + "." + signPayload(b)
@@ -993,6 +1013,7 @@ private fun SbsOwnerScreen(onBack: () -> Unit) {
     var last by remember { mutableStateOf("") }
     var dev by remember { mutableStateOf("") }
     var lastDev by remember { mutableStateOf("") }
+    var hide by remember { mutableStateOf(false) }
 
     if (!unlocked) {
         PageScaffold("COIN DU PROPRIÉTAIRE", onBack) {
@@ -1089,6 +1110,13 @@ private fun SbsOwnerScreen(onBack: () -> Unit) {
         OutlinedTextField(value = dev, onValueChange = { dev = it.uppercase().filter { c -> c.isLetterOrDigit() || c == '-' }.take(17) },
             modifier = Modifier.fillMaxWidth(), singleLine = true,
             label = { Text("ID appareil du client (facultatif)") })
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.weight(1f)) {
+                Text("Masquer les détails du serveur", color = scheme.onSurface, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                SbsInfoText("Adresse, port, ID, SNI cachés chez le client, sans modification ni partage.")
+            }
+            androidx.compose.material3.Switch(checked = hide, onCheckedChange = { hide = it })
+        }
         SbsInfoText("🔒 Si tu remplis l'ID, le fichier ne marche que sur ce téléphone : le client ne peut pas le partager. Il trouve son ID dans Paramètres → Mon ID appareil.")
         Spacer(Modifier.height(6.dp))
         SoftButton("COLLER LE LIEN") {
@@ -1119,9 +1147,9 @@ private fun SbsOwnerScreen(onBack: () -> Unit) {
             else if (endMs <= System.currentTimeMillis()) toast(context, "Choisis une date dans le futur")
             else if (dev.isNotBlank() && dev.length != 17) toast(context, "ID appareil incomplet (format XXXXX-XXXXX-XXXXX)")
             else {
-                last = makePackage(name.trim(), l, endMs, dev)
+                last = makePackage(name.trim(), l, endMs, dev, hide)
                 lastDev = dev
-                val line = "${System.currentTimeMillis()}|${name.trim()}" + (if (dev.isNotBlank()) " 🔒" else "") + "|$endMs|$last"
+                val line = "${System.currentTimeMillis()}|${name.trim()}" + (if (dev.isNotBlank()) " 🔒" else "") + (if (hide) " 🙈" else "") + "|$endMs|$last"
                 hist = (listOf(line) + hist.split("\n").filter { it.isNotBlank() }).take(50).joinToString("\n")
                 MmkvManager.encodeSettings("sbs_owner_hist", hist)
                 shareText(context, last)
@@ -1714,6 +1742,7 @@ fun SbsImportDialog(onAction: (MainAction) -> Unit, onDismiss: () -> Unit) {
                         MmkvManager.encodeSettings("sbs_pending_before", MmkvManager.decodeAllServerList().joinToString(","))
                         MmkvManager.encodeSettings("sbs_pending", "${System.currentTimeMillis()}|${pk.third}|${pk.first}")
                         onAction(MainAction.ImportBatchConfig(withName(pk.second, pk.first)))
+                        if (packageHide(t)) addHiddenHost(hostOfLink(pk.second))
                         toast(context, "Compte ${pk.first} importé")
                     }
                 } else if (t.isNotBlank()) onAction(MainAction.ImportBatchConfig(t))
@@ -1908,7 +1937,7 @@ private fun SbsDiagScreen(isRunning: Boolean, selectedGuid: String?, onBack: () 
         "VPN" to (if (isRunning) "Connecté" else "Déconnecté"),
         "Compte" to (profile?.remarks ?: "Aucun compte"),
         "Type" to (profile?.configType?.name ?: "—"),
-        "Serveur" to (if (profile != null) (profile.server ?: "") + ":" + (profile.serverPort ?: "") else "—"),
+        "Serveur" to (if (profile != null) (if (isHiddenHost(profile.server)) "masqué" else (profile.server ?: "") + ":" + (profile.serverPort ?: "")) else "—"),
         "Transport" to ((profile?.network ?: "—") + " / " + (profile?.security ?: "aucune")),
         "Certificat" to (if (profile?.security != "tls") "sans objet" else if (pin.isNullOrBlank()) "vide (rempli à la prochaine connexion)" else "enregistré"),
         "Réseau" to (networkType(context) + " · " + operatorName(context)),

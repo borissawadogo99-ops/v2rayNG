@@ -75,6 +75,13 @@ abstract class BaseServerActivity : BaseComponentActivity() {
             window.setSoftInputMode(adjustment or LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN)
         }
         initialConfig = viewModel.loadConfig(editGuid, serverConfigType)
+        run {
+            val h = initialConfig.server.orEmpty()
+            if (h.isNotBlank() && (MmkvManager.decodeSettingsString("sbs_hidden_hosts", "") ?: "").split(",").contains(h)) {
+                android.widget.Toast.makeText(this, "Compte protégé : détails masqués", android.widget.Toast.LENGTH_SHORT).show()
+                finish()
+            }
+        }
     }
 
     @Composable
